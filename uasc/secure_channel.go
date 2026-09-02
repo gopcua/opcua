@@ -381,6 +381,16 @@ func (s *SecureChannel) dispatcher() {
 			ch, ok := s.popHandler(msg.RequestID)
 
 			if !ok {
+				// An Error message carries no request id, so no handler
+				// matches it. Fail the requests in flight instead of
+				// dropping it, or they wait until the socket closes.
+				if msg.Err != nil {
+					debug.Printf("uasc %d/%d: no handler for error, failing requests in flight: %v",
+						s.c.ID(), msg.RequestID, msg.Err)
+					s.failPending(msg.Err)
+					continue
+				}
+
 				debug.Printf("uasc %d/%d: no handler for %T", s.c.ID(), msg.RequestID, msg.body)
 				continue
 			}
@@ -1223,6 +1233,25 @@ func (s *SecureChannel) sendRequestWithTimeout(
 	case <-timer.C:
 		s.popHandler(reqID)
 		return ua.StatusBadTimeout
+	}
+}
+
+// failPending sends err to every request waiting for a reply and removes
+// their handlers.
+func (s *SecureChannel) failPending(err error) {
+	s.handlersMu.Lock()
+	pending := make([]chan *MessageBody, 0, len(s.handlers))
+	for reqID, ch := range s.handlers {
+		pending = append(pending, ch)
+		delete(s.handlers, reqID)
+	}
+	s.handlersMu.Unlock()
+
+	for _, ch := range pending {
+		select {
+		case ch <- &MessageBody{Err: err}:
+		default:
+		}
 	}
 }
 
