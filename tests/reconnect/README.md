@@ -71,9 +71,12 @@ that main.
 | `republish_after_reconnect_test.go` | the client never asked for the notification it missed |
 | `republish_asks_for_each_missed_number_test.go` | the client never asked for what it missed, so there was no loop to walk |
 
-One row carries a constant today.
+Two rows carry a constant today.
 `no_acknowledgements_when_nothing_is_available_test.go` is the one 907
-did not fix. `data_resumes_after_late_bad_no_subscription_test.go`,
+did not fix. `close_waits_for_the_reconnect_monitor_test.go` scores
+`Client.Close` returning while the reconnect monitor is still inside the
+application's StateChangedFunc; https://github.com/gopcua/opcua/pull/920
+fixes it, and its constant goes out in the commit that merges it. `data_resumes_after_late_bad_no_subscription_test.go`,
 written after 907, passes and carries no constant:
 https://github.com/gopcua/opcua/pull/957 closed it by making the publish
 loop pause itself after a failed Publish only when no pause or resume

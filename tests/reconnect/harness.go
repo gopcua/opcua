@@ -1603,6 +1603,20 @@ type runOptions struct {
 	Settle time.Duration
 }
 
+// waitOn polls ok until it holds and returns "" then, or the reason when the
+// deadline passes first.
+func waitOn(reason string, ok func() bool) string {
+	deadline := time.After(10 * time.Second)
+	for !ok() {
+		select {
+		case <-deadline:
+			return reason
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
 // runScenario drives one reconnect scenario against the scripted server and
 // returns the runRecord the test reads. It never aborts: a stage it could not
 // reach is recorded in HarnessErr.
