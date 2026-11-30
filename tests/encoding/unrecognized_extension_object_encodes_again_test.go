@@ -70,8 +70,7 @@ import (
 
 func TestUnrecognizedExtensionObjectEncodesAgain(t *testing.T) {
 	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it. It names no
-	// pull request because the constant is deleted by whoever merges the fix.
+	// in place of a failure. ../README.md says when to delete it.
 	const knownBug = "the decoder drops the body of an ExtensionObject whose type it does not recognize, and the encoder panics on the object the decoder leaves behind"
 
 	// Table 25's ExtensionObject: a FourByte NodeId naming ns=2;i=1234 (no

@@ -76,11 +76,16 @@ Two rows carry a constant today.
 did not fix. `close_waits_for_the_reconnect_monitor_test.go` scores
 `Client.Close` returning while the reconnect monitor is still inside the
 application's StateChangedFunc; https://github.com/gopcua/opcua/pull/920
-fixes it, and its constant goes out in the commit that merges it. `data_resumes_after_late_bad_no_subscription_test.go`,
-written after 907, passes and carries no constant:
-https://github.com/gopcua/opcua/pull/957 closed it by making the publish
-loop pause itself after a failed Publish only when no pause or resume
-happened while that Publish was in flight (issue #895).
+fixes it, and its constant goes out in the commit that merges it. It is
+the one row here with no OPC UA clause behind it: Part 4 says nothing
+about when a library's own Close may return, so the row holds gopcua to
+its own documentation of Close instead.
+
+`data_resumes_after_late_bad_no_subscription_test.go`, written after 907,
+passes and carries no constant: https://github.com/gopcua/opcua/pull/957
+closed it by making the publish loop pause itself after a failed Publish
+only when no pause or resume happened while that Publish was in flight
+(issue #895).
 
 ## Rows that score a pull request
 

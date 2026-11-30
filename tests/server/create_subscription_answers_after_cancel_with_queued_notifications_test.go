@@ -5,7 +5,7 @@
 // answering the next CreateSubscription, on any connection. The cancel
 // ends the subscription's own reader; the notifications still queued for
 // it then have nowhere to go, and what the row scores is that the server
-// treats them as that one subscription's loss: the next client's
+// treats them as that one subscription's loss: the same client's next
 // CreateSubscription is answered and the server still answers a client
 // that never held the cancelled subscription.
 //
@@ -22,18 +22,19 @@
 //
 // Neighbouring rows: delete_monitored_items_on_a_deleted_subscription_answers_test.go
 // drives a deletion the server has already finished and scores its
-// answers; this row drives a deletion that is still in flight - the
-// initial notifications of 150 monitored items are queued when the
-// cancel lands - and scores what the server does to everyone else while
-// it digests it. hello_answered_after_a_client_resets_before_its_own_test.go
+// answers; this row drives a delete that completes while the
+// initial notifications of 150 monitored items are still queued - the
+// cancel is Subscription.Cancel, a DeleteSubscriptions call - and scores what the server does to everyone else while
+// it digests it. hello_answered_after_a_client_resets_before_its_hello_test.go
 // and hello_answered_while_another_client_stays_silent_test.go score the
 // same answering obligation at the transport; a server can fail both for
 // the same visible reason and the rows are kept apart because the
 // mechanisms are different.
 //
 // The row runs against the in-tree gopcua server brought up by the
-// shared fixture in harness.go, one client of its own for the scored
-// CreateSubscription and a second fresh client for the GetEndpoints.
+// shared fixture in harness.go. The scored CreateSubscription is the
+// harness client's own; the GetEndpoints goes through
+// getEndpointsAnswered, which connects a fresh client.
 // The stimulus is the harness client's own Subscribe, 150 monitored
 // items on the harness's one tag, and a Cancel that lands while the
 // items' initial notifications are still queued - each item's creation
@@ -92,8 +93,10 @@ func TestCreateSubscriptionAnswersAfterCancelWithQueuedNotifications(t *testing.
 
 	// The stimulus: a subscription with 150 monitored items on the one
 	// tag, cancelled while the items' initial notifications are still
-	// queued. 150 exceeds the server's notification channel, so the
-	// sends cannot all have completed when the cancel lands.
+	// queued. Each item's creation starts a ChangeNotification that sends
+	// one notification per item on the tag, up to 150 x 150 in all, into a
+	// channel that holds 100; measured on main, the cancel lands while
+	// those sends are pending in every run.
 	sub, err := h.client.Subscribe(ctx, &opcua.SubscriptionParameters{
 		Interval: 100 * time.Millisecond,
 	}, make(chan *opcua.PublishNotificationData, 1000))

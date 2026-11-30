@@ -1603,6 +1603,64 @@ type runOptions struct {
 	Settle time.Duration
 }
 
+// streamWithHeldPublish subscribes c to the monitored node, records every
+// delivered notification in srv's recorder, and waits until the stream is
+// live and the server is holding a Publish for a drop to land on. It
+// returns "" or the reason the stream could not be brought to that point.
+// runScenario and the Close row both call it.
+func streamWithHeldPublish(ctx context.Context, c *opcua.Client, srv *server) string {
+	notifs := make(chan *opcua.PublishNotificationData, 32)
+	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, notifs)
+	if err != nil {
+		return fmt.Sprintf("subscribing: %v", err)
+	}
+	go func() {
+		for n := range notifs {
+			dcn, ok := n.Value.(*ua.DataChangeNotification)
+			if !ok || len(dcn.MonitoredItems) == 0 {
+				continue
+			}
+			if seq, ok := dcn.MonitoredItems[0].Value.Value.Value().(int32); ok {
+				srv.rec.recordDelivery(uint32(seq))
+			}
+		}
+	}()
+
+	item := opcua.NewMonitoredItemCreateRequestWithDefaults(monitoredNode, ua.AttributeIDValue, 1)
+	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, item); err != nil {
+		return fmt.Sprintf("monitoring the item: %v", err)
+	}
+
+	// Wait until the stream is live: the application's callback has received
+	// a notification.
+	deadline := time.After(10 * time.Second)
+	for {
+		if srv.rec.deliveryCount() > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			return "no notification reached the application before the drop command"
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	// Wait until the server is holding a Publish, so that its notification
+	// cannot reach the client before the drop.
+	heldDeadline := time.After(10 * time.Second)
+	for {
+		if srv.rec.heldPublishSeq() != 0 {
+			break
+		}
+		select {
+		case <-heldDeadline:
+			return "the client never left a publish outstanding for the server to hold; the loss could not be constructed"
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
 // waitOn polls ok until it holds and returns "" then, or the reason when the
 // deadline passes first.
 func waitOn(reason string, ok func() bool) string {
@@ -1684,58 +1742,9 @@ func runScenario(opts runOptions) runRecord {
 		closeCancel()
 	}()
 
-	notifs := make(chan *opcua.PublishNotificationData, 32)
-	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, notifs)
-	if err != nil {
-		out.HarnessErr = fmt.Sprintf("subscribing: %v", err)
+	if why := streamWithHeldPublish(ctx, c, srv); why != "" {
+		out.HarnessErr = why
 		return out
-	}
-	go func() {
-		for n := range notifs {
-			dcn, ok := n.Value.(*ua.DataChangeNotification)
-			if !ok || len(dcn.MonitoredItems) == 0 {
-				continue
-			}
-			if seq, ok := dcn.MonitoredItems[0].Value.Value.Value().(int32); ok {
-				srv.rec.recordDelivery(uint32(seq))
-			}
-		}
-	}()
-
-	item := opcua.NewMonitoredItemCreateRequestWithDefaults(monitoredNode, ua.AttributeIDValue, 1)
-	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, item); err != nil {
-		out.HarnessErr = fmt.Sprintf("monitoring the item: %v", err)
-		return out
-	}
-
-	// Wait until the stream is live: the application's callback has received
-	// a notification.
-	deadline := time.After(10 * time.Second)
-	for {
-		if srv.rec.deliveryCount() > 0 {
-			break
-		}
-		select {
-		case <-deadline:
-			out.HarnessErr = "no notification reached the application before the drop command"
-			return out
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-
-	// Wait until the server is holding a Publish, so that its notification
-	// cannot reach the client before the drop.
-	heldDeadline := time.After(10 * time.Second)
-	for {
-		if srv.rec.heldPublishSeq() != 0 {
-			break
-		}
-		select {
-		case <-heldDeadline:
-			out.HarnessErr = "the client never left a publish outstanding for the server to hold; the loss could not be constructed"
-			return out
-		case <-time.After(10 * time.Millisecond):
-		}
 	}
 
 	srv.drop()

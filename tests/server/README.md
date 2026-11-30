@@ -137,7 +137,7 @@ One constant stands per row below that says so, declared inside its test functio
 | row | state |
 |---|---|
 | `browse_include_subtypes_false_excludes_proper_subtypes_test.go` | `knownBug` stands: with `includeSubtypes=false`, Browse still returns references whose type is a proper subtype of the requested one (`server/view_service.go`, `suitableRefType`). https://github.com/gopcua/opcua/pull/950 does not fix this half. |
-| `hello_answered_after_a_client_resets_before_its_own_test.go` | `knownBug` stands: the accept loop takes a client's reset before its Hello for a closed listener and stops accepting. https://github.com/gopcua/opcua/pull/928 fixes it. |
+| `hello_answered_after_a_client_resets_before_its_hello_test.go` | `knownBug` stands: the accept loop takes a client's reset before its Hello for a closed listener and stops accepting. https://github.com/gopcua/opcua/pull/928 fixes it. |
 | `hello_answered_while_another_client_stays_silent_test.go` | `knownBug` stands: the UACP handshake runs inside the accept loop with no deadline, so a silent client blocks every later one. https://github.com/gopcua/opcua/pull/928 fixes it. |
 | `create_subscription_answers_after_cancel_with_queued_notifications_test.go` | `knownBug` stands: a cancelled subscription's queued notifications wedge the server's message loop. https://github.com/gopcua/opcua/pull/929 fixes it (about 30 s per run on `main`, the wedge's shutdown). |
 | `publish_answered_on_the_new_channel_after_reactivation_test.go` | `knownBug` stands: Publish responses go to the channel the subscription was created on, so a client that re-activated its session on a new channel gets no answer. https://github.com/gopcua/opcua/pull/934 fixes it. |
@@ -168,7 +168,9 @@ the calling goroutine while the caller holds the namespace lock
   checkable in this tree, and the first author with the Part 3 text in
   front of them should confirm or correct it.
 - **Q6 reads**: at least one other server's source read against each
-  row, per the six questions in `../README.md`. None has been read.
+  row, per the six questions in `../README.md`. The rows added on
+  2026-11-27 have open62541 read against them; the earlier rows have
+  none, and their headers say so.
 - **A wire recorder around the in-tree server**, if a future row's
   verdict must rest on bytes the server actually sent. The recorder in
   `tests/reconnect/harness.go` is welded into that package's scripted

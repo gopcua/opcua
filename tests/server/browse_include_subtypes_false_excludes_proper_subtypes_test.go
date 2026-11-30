@@ -25,13 +25,12 @@
 // entries, which ends the panic but not this, so this row lands now
 // behind a knownBug constant and stays red after that fix.
 //
-// Neighbouring rows:
-// browse_include_subtypes_returns_only_the_exact_reference_type_test.go
-// scores the same obligation on a referenceTypeId whose closure holds
-// HasSubtype, which is the closure that crashes the server, and lands
-// with the fix for that crash; this row picks HasComponent, whose
-// closure holds no HasSubtype, so the panic cannot reach it and what it
-// scores is the wrong result that survives the fix.
+// Neighbouring rows: none yet. The same obligation on a referenceTypeId
+// whose closure holds HasSubtype - the closure that crashes the server -
+// gets its row with the fix for that crash, because a panic cannot sit on
+// main behind a constant. This row picks HasComponent, whose closure
+// holds no HasSubtype, so the panic cannot reach it and what it scores is
+// the wrong result that survives the fix.
 //
 // The row runs against its own in-tree gopcua server holding one
 // NodeNameSpace, not the harness default, and constructs its own case:
@@ -42,7 +41,7 @@
 // (server/namespace_map.go:76) never consults suitableRef, a separate
 // gap this row does not score. The browse itself goes through the real
 // ViewService.Browse over the wire with a real gopcua client, through
-// the shared browseRefs helper. See harness.go.
+// browseRefs at the end of this file. See harness.go.
 //
 // The row asserts that the child is returned when the filter asks for
 // HasComponent with includeSubtypes=true - a setup check, so the false
@@ -154,4 +153,33 @@ func TestBrowseIncludeSubtypesFalseExcludesProperSubtypes(t *testing.T) {
 			"the referenceTypeId itself, and the HasOrderedComponent child "+
 			"is a proper subtype of the HasComponent filter", exactRefs)
 	}
+}
+
+// browseRefs asks c to browse node forward with the given
+// referenceTypeId and includeSubtypes, and returns the references that
+// came back and "" - or nil and the reason the browse was not answered
+// with a Good result.
+func browseRefs(c *opcua.Client, node, refType *ua.NodeID, includeSubtypes bool) ([]*ua.ReferenceDescription, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	resp, err := c.Browse(ctx, &ua.BrowseRequest{
+		RequestHeader: &ua.RequestHeader{},
+		NodesToBrowse: []*ua.BrowseDescription{{
+			NodeID:          node,
+			BrowseDirection: ua.BrowseDirectionForward,
+			ReferenceTypeID: refType,
+			IncludeSubtypes: includeSubtypes,
+			ResultMask:      uint32(ua.BrowseResultMaskAll),
+		}},
+	})
+	if err != nil {
+		return nil, fmt.Sprintf("the browse did not complete: %v", err)
+	}
+	if len(resp.Results) != 1 {
+		return nil, fmt.Sprintf("the browse returned %d results for the one node asked", len(resp.Results))
+	}
+	if resp.Results[0].StatusCode != ua.StatusOK {
+		return nil, fmt.Sprintf("the browse result was %v, not Good", resp.Results[0].StatusCode)
+	}
+	return resp.Results[0].References, ""
 }

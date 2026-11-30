@@ -14,14 +14,16 @@
 // a state on the state channel can arrive after the application has
 // released everything it kept around the client.
 //
-// The neighbouring rows all score the monitor while it runs; this one
-// scores when it may stop. No other row drives Close.
+// Neighbouring rows: data_resumes_after_reconnect_test.go and
+// republish_after_reconnect_test.go score the monitor while it runs; this
+// row scores when it may stop. No other row drives Close.
 //
 // The row runs against the default scripted server, under a run shape of
 // its own rather than runScenario's, because that one owns the drop and
-// closes the client itself: this row connects, subscribes and monitors
-// exactly as runScenario does - the held Publish the drop needs is why the
-// subscription is there at all - then holds the monitor inside the
+// closes the client itself: this row connects, then subscribes and waits
+// for a held Publish through streamWithHeldPublish, as runScenario does -
+// the held Publish the drop needs is why the subscription is there at all -
+// then holds the monitor inside the
 // application's own StateChangedFunc on Disconnected, the state the
 // monitor publishes first on a dropped transport, and commands Close
 // while it is held. See harness.go.
@@ -125,36 +127,7 @@ func TestCloseWaitsForTheReconnectMonitor(t *testing.T) {
 
 	// The subscription exists so that the server holds a Publish for the
 	// drop to land on; the notifications themselves are not scored.
-	notifs := make(chan *opcua.PublishNotificationData, 32)
-	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, notifs)
-	if err != nil {
-		t.Fatalf("could not set the test up: subscribing: %v", err)
-	}
-	go func() {
-		for n := range notifs {
-			dcn, ok := n.Value.(*ua.DataChangeNotification)
-			if !ok || len(dcn.MonitoredItems) == 0 {
-				continue
-			}
-			if seq, ok := dcn.MonitoredItems[0].Value.Value.Value().(int32); ok {
-				srv.rec.recordDelivery(uint32(seq))
-			}
-		}
-	}()
-	item := opcua.NewMonitoredItemCreateRequestWithDefaults(monitoredNode, ua.AttributeIDValue, 1)
-	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, item); err != nil {
-		t.Fatalf("could not set the test up: monitoring the item: %v", err)
-	}
-
-	// The stream must be live and one Publish held before the drop: the
-	// drop commands the transport of the held Publish, so without one the
-	// commanded drop never applies.
-	if why := waitOn("no notification reached the application before the drop command",
-		func() bool { return srv.rec.deliveryCount() > 0 }); why != "" {
-		t.Fatalf("could not set the test up: %s", why)
-	}
-	if why := waitOn("the client never left a publish outstanding for the server to hold",
-		func() bool { return srv.rec.heldPublishSeq() != 0 }); why != "" {
+	if why := streamWithHeldPublish(ctx, c, srv); why != "" {
 		t.Fatalf("could not set the test up: %s", why)
 	}
 
@@ -242,5 +215,8 @@ late:
 	case lateCallback:
 		t.Errorf("a state callback arrived after Close had returned: the reconnect " +
 			"monitor outlives the Close that claims to have closed it")
+	default:
+		t.Log("Close held off returning until the reconnect monitor had ended, and no " +
+			"state callback followed it out")
 	}
 }

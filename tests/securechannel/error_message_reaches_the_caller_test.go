@@ -124,7 +124,7 @@ func TestErrorMessageReachesTheCaller(t *testing.T) {
 			"and Dial returned no error")
 	case errors.Is(dialErr, ua.StatusBadSecurityChecksFailed) && knownBug != "":
 		t.Errorf("this now passes (Dial returned the status the server sent: %v) - "+
-			"delete the knownBug constant and the arms that read it, in the commit that fixed it", dialErr)
+			"delete the knownBug constant, every arm that reads it, and anything only those arms used, in the commit that fixed it", dialErr)
 	case errors.Is(dialErr, ua.StatusBadSecurityChecksFailed):
 		t.Logf("Dial returned the status the server sent it: %v", dialErr)
 	case errors.Is(dialErr, io.EOF) && knownBug != "":

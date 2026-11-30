@@ -34,7 +34,10 @@
 // whether an answer arrived from the response handler having run, not
 // from Send's error: Send returns any ServiceResult that is not Good as
 // its error (uasc/secure_channel.go:562), so the answer the row demands
-// arrives as an error too. The known-bug arm keys on an absence - no
+// arrives as an error too. It deliberately does not score what a client
+// does with the Bad_NoSubscription; that is
+// ../reconnect/data_resumes_after_late_bad_no_subscription_test.go's. The
+// known-bug arm keys on an absence - no
 // answer within respond - because a parked request leaves nothing to
 // key on; a server that answers nothing at all would land there as
 // well, and the harness client's activated session is what shows the

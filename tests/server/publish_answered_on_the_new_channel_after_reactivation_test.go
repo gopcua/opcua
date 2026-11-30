@@ -45,7 +45,8 @@
 // is read from the response handler having run, not from Send's error,
 // which also carries any ServiceResult that is not Good. It does not ask
 // which channel the server held a reference to, only where the answer
-// lands. The data change is the stimulus, not the outcome; whether the
+// lands. subscribeTo's initial notification is the stimulus, not the
+// outcome; whether the
 // notification carries fresh or queued data is not this row's to score.
 // The known-bug arm keys on an absence - no answer within respond -
 // because an answer sent to a dead socket leaves nothing on the new

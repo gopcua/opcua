@@ -18,7 +18,7 @@
 // after it. The nearest conformance unit would be a Part 7 server
 // transport unit; not verified, none is named here.
 //
-// Neighbouring rows: hello_answered_after_a_client_resets_before_its_own_test.go
+// Neighbouring rows: hello_answered_after_a_client_resets_before_its_hello_test.go
 // scores the same obligation against the other way the accept loop stops
 // serving later clients - a handshake whose client reset. The two rows
 // are one behaviour in two stimuli; the accept loop's liveness is what
