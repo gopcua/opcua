@@ -29,6 +29,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/gopcua/opcua"
@@ -66,6 +67,10 @@ type harness struct {
 	// run. The initial one is consumed there, so what remains is the
 	// result of whatever the row did afterwards.
 	notify chan *opcua.PublishNotificationData
+
+	// sub is the subscription subscribeTo created, so a row can name its
+	// id before it does anything to the connection it arrived on.
+	sub *opcua.Subscription
 }
 
 // startServerAndClient brings up an in-tree server holding a MapNamespace
@@ -146,6 +151,7 @@ func (h *harness) subscribeTo(key string) (func(), string) {
 	if err != nil {
 		return nil, fmt.Sprintf("subscribe: %v", err)
 	}
+	h.sub = sub
 	teardown := func() { _ = sub.Cancel(ctx) }
 
 	node := ua.NewStringNodeID(h.ns.ID(), key)
@@ -211,6 +217,53 @@ func (h *harness) expectNotification(want int32) string {
 				respond)
 		}
 	}
+}
+
+// hostPort strips the opc.tcp scheme and any trailing path from an
+// endpoint URL, for a row that dials the transport by hand to make a
+// connection the in-tree server's own code never shaped.
+func hostPort(endpoint string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(endpoint, "opc.tcp://"), "/")
+}
+
+// getEndpointsAnswered reports whether a client that has never been on the
+// wire before completes a GetEndpoints against endpoint within bound - a
+// fresh TCP connection, a fresh UACP handshake and the service round trip.
+// It returns plain values; the row turns them into the verdict.
+func getEndpointsAnswered(endpoint string, bound time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	_, err := opcua.GetEndpoints(ctx, endpoint)
+	return err == nil
+}
+
+// browseRefs asks c to browse node forward with the given
+// referenceTypeId and includeSubtypes, and returns the references that
+// came back and "" - or nil and the reason the browse was not answered
+// with a Good result.
+func browseRefs(c *opcua.Client, node, refType *ua.NodeID, includeSubtypes bool) ([]*ua.ReferenceDescription, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	resp, err := c.Browse(ctx, &ua.BrowseRequest{
+		RequestHeader: &ua.RequestHeader{},
+		NodesToBrowse: []*ua.BrowseDescription{{
+			NodeID:          node,
+			BrowseDirection: ua.BrowseDirectionForward,
+			ReferenceTypeID: refType,
+			IncludeSubtypes: includeSubtypes,
+			ResultMask:      uint32(ua.BrowseResultMaskAll),
+		}},
+	})
+	if err != nil {
+		return nil, fmt.Sprintf("the browse did not complete: %v", err)
+	}
+	if len(resp.Results) != 1 {
+		return nil, fmt.Sprintf("the browse returned %d results for the one node asked", len(resp.Results))
+	}
+	if resp.Results[0].StatusCode != ua.StatusOK {
+		return nil, fmt.Sprintf("the browse result was %v, not Good", resp.Results[0].StatusCode)
+	}
+	return resp.Results[0].References, ""
 }
 
 // freePort asks the kernel for an unused TCP port. The in-tree server's
