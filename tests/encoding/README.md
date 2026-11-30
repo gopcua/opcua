@@ -47,8 +47,15 @@ cites it says so; a row that does not has not read it.
 
 ## The knownBug ledger
 
-No knownBug constant stands in this package: each row that carried one
-has been closed by the fix that deleted it.
+One knownBug constant stands:
+`unrecognized_extension_object_encodes_again_test.go` (OPC 10000-6
+§5.2.2.15): the decoder drops the body of an ExtensionObject whose type
+it does not recognize, and the encoder panics on what is left.
+https://github.com/gopcua/opcua/pull/940 fixes it; the constant goes out
+in the commit that merges it.
+
+Every other row that carried one has been closed by the fix that deleted
+it.
 
 - `datetime_out_of_range_saturates_test.go` carried its constant until
   https://github.com/gopcua/opcua/pull/955 made the decoder saturate
