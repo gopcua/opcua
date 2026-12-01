@@ -17,7 +17,8 @@ import (
 // caller storage a renewal appends to while it iterates, a data race
 // the -race detector scores; this test pins the copy the comment on
 // the lookup already promises, which is the part a single-threaded run
-// can score.
+// can score. A different race-free fix, such as the caller iterating
+// the bucket under instancesMu, would fail this test.
 func TestGetInstancesBySecureChannelIDReturnsACopy(t *testing.T) {
 	sc := &SecureChannel{instances: map[uint32][]*channelInstance{
 		1: {
