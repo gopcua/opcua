@@ -154,7 +154,7 @@ func TestScheduleRenewalReportsFailedRenewal(t *testing.T) {
 		serverErr <- nil
 	}()
 
-	// the renewal timer fires at 75% of the token lifetime
+	// the renewal timer fires within the sub-second token lifetime
 	go sc.scheduleRenewal(instance)
 
 	select {
@@ -221,7 +221,7 @@ func TestScheduleRenewalSilentWhenChannelClosesDuringRenewal(t *testing.T) {
 		opnReceived <- nil
 	}()
 
-	// the renewal timer fires at 75% of the token lifetime
+	// the renewal timer fires within the sub-second token lifetime
 	go sc.scheduleRenewal(instance)
 	require.NoError(t, <-opnReceived, "the fake server received the renewal request")
 
