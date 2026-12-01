@@ -476,6 +476,62 @@ func TestVariant(t *testing.T) {
 			},
 		},
 		{
+			Name:   "[]ByteString",
+			Struct: MustVariant([][]byte{{0xca, 0xfe}, {0xaf, 0xfe}}),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x02, 0x00, 0x00, 0x00, 0xca, 0xfe,
+				0x02, 0x00, 0x00, 0x00, 0xaf, 0xfe,
+			},
+		},
+		{
+			Name:   "[]ByteString empty",
+			Struct: MustVariant([][]byte{}),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x00, 0x00, 0x00, 0x00,
+			},
+		},
+		{
+			Name:   "[]ByteString(nil)",
+			Struct: MustVariant([][]byte(nil)),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0xff, 0xff, 0xff, 0xff,
+			},
+		},
+		{
+			Name: "[2][2]ByteString",
+			Struct: MustVariant([][][]byte{
+				{{0xca}, {0xfe}},
+				{{0xaf}, {0xbe}},
+			}),
+			Bytes: []byte{
+				// variant encoding mask
+				0xcf,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 0xca,
+				0x01, 0x00, 0x00, 0x00, 0xfe,
+				0x01, 0x00, 0x00, 0x00, 0xaf,
+				0x01, 0x00, 0x00, 0x00, 0xbe,
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+		},
+		{
 			Name:   "[]string(nil)",
 			Struct: MustVariant([]string(nil)),
 			Bytes: []byte{
@@ -487,6 +543,83 @@ func TestVariant(t *testing.T) {
 		},
 	}
 	RunCodecTest(t, cases)
+}
+
+// TestVariantByteStringArrayRoundTrip decodes the literal bytes of a
+// Variant holding an array of ByteStrings and requires Encode to return
+// the same bytes. The variants come off the wire because NewVariant
+// rejects an array whose ByteString elements differ in length or contain
+// a nil, while the encoding carries both, so a decoded value is the only
+// route to the encoder for them.
+func TestVariantByteStringArrayRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		b    []byte
+	}{
+		{
+			name: "elements of different lengths",
+			b: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+			},
+		},
+		{
+			name: "null element",
+			b: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0xff, 0xff, 0xff, 0xff,
+			},
+		},
+		{
+			name: "array dimensions",
+			b: []byte{
+				// variant encoding mask
+				0xcf,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+				0xff, 0xff, 0xff, 0xff,
+				0x01, 0x00, 0x00, 0x00, 'd',
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := new(Variant)
+			_, err := Decode(tt.b, v)
+			require.NoError(t, err, "Decode failed")
+
+			got, err := v.Encode()
+			require.NoError(t, err, "Encode failed")
+			require.Equal(t, tt.b, got, "Encoded payload not equal")
+		})
+	}
+}
+
+func TestVariantEncodeUnsupportedValue(t *testing.T) {
+	// a value with no encoding writes nothing and leaves a truncated
+	// message, so Encode reports an error instead
+	v := &Variant{mask: byte(TypeIDString), value: 42}
+	_, err := v.Encode()
+	require.Error(t, err, "expected an error for a value that cannot be encoded")
 }
 
 func TestMustVariant(t *testing.T) {
@@ -655,6 +788,22 @@ func TestSet(t *testing.T) {
 				mask:        byte(VariantArrayValues | TypeIDByteString),
 				arrayLength: 2,
 				value:       [][]byte{{0xca, 0xfe}, {0xaf, 0xfe}},
+			},
+		},
+		{
+			v: [][]byte{},
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: 0,
+				value:       [][]byte{},
+			},
+		},
+		{
+			v: [][]byte(nil),
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: -1,
+				value:       [][]byte(nil),
 			},
 		},
 		{
