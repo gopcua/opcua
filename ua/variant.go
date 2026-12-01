@@ -134,9 +134,19 @@ func (m *Variant) decode(b []byte, depth int) (int, error) {
 	}
 
 	// check the type
+	//
+	// OPC 10000-6 §5.2.2.16: built-in type ids 26 through 31 are not
+	// assigned yet, decoders shall accept them and assume the value is a
+	// ByteString or an array of ByteStrings, and encoders shall not use
+	// them. Keeping the ByteString id rather than the wire id makes a
+	// re-encode of such a variant use the id encoders are allowed to use.
+	// A higher id is invalid: BadDecodingError.
+	if m.Type() >= 26 && m.Type() <= 31 {
+		m.mask = m.mask&0xc0 | byte(TypeIDByteString)
+	}
 	typ, ok := variantTypeIDToType[m.Type()]
 	if !ok {
-		return buf.Pos(), errors.Errorf("invalid type id: %d", m.Type())
+		return buf.Pos(), StatusBadDecodingError
 	}
 
 	// read single value and return
