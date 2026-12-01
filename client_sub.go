@@ -279,9 +279,15 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 			// Process the republished notification and advance sequence number
 			if res.NotificationMessage != nil {
 				c.notifySubscription(ctx, sub, res.NotificationMessage)
+				// A Publish still in flight when the publish loop paused
+				// may have delivered a number past the ones this walk
+				// restores, so hold the lock the publish loop writes
+				// these fields under and move the watermark forward
+				// only: moved backwards, it would let a later re-send
+				// of that higher number pass the already-delivered
+				// check and be delivered twice.
 				c.subMux.Lock()
-				sub.lastSeq = res.NotificationMessage.SequenceNumber
-				sub.nextSeq = sub.lastSeq + 1
+				sub.advanceSeq_NeedsSubMuxLock(res.NotificationMessage.SequenceNumber)
 				nextSeq = sub.nextSeq
 				c.subMux.Unlock()
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
@@ -781,6 +787,21 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 // ring: a number at or behind lastSeq was delivered before.
 func seqAlreadyDelivered(lastSeq, seq uint32) bool {
 	return seq == lastSeq || seq-lastSeq > 0x80000000
+}
+
+// advanceSeq_NeedsSubMuxLock moves the subscription's sequence number
+// watermark to the number a Republish returned, but never backwards on
+// the ring. A Publish still in flight when the publish loop paused may
+// have delivered a higher number than the one the walk restores behind
+// it, and a watermark moved back to that lower number would let a later
+// re-send of the higher one pass seqAlreadyDelivered and be delivered
+// twice. The caller must hold the client's subMux, the lock the publish
+// loop writes lastSeq and nextSeq under.
+func (sub *Subscription) advanceSeq_NeedsSubMuxLock(seq uint32) {
+	if !seqAlreadyDelivered(sub.lastSeq, seq) {
+		sub.lastSeq = seq
+	}
+	sub.nextSeq = sub.lastSeq + 1
 }
 
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {

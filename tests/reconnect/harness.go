@@ -141,9 +141,9 @@ type recorder struct {
 	// field. The re-send publishStep issues reads it, and nothing else: a
 	// run without the option never reaches that arm.
 	resendOnDrop bool
-	// resendDone is set once the re-send publishStep has issued has gone
-	// out, so it happens once per run, and resentSeq is the sequence number
-	// it re-sent, and zero while it has not.
+	// resendDone is set once the re-send has gone out, so the re-send
+	// happens once per run, and resentSeq is the sequence number it
+	// re-sent, and zero until it has gone out.
 	resendDone bool
 	resentSeq  uint32
 	// dropStarted is set just before the connection is closed, so a client
@@ -676,7 +676,10 @@ func (o *recorder) publishStep(connID int) (seq uint32, hold bool) {
 		// retransmission queue; see that option. It creates nothing, so
 		// lastSeq does not move, it answers the first Publish the server
 		// answers after the drop, and it happens once: every later Publish
-		// is answered with fresh data again.
+		// is answered with fresh data again. The heldSeq > 1 guard keeps
+		// the zero value of ResentSeq meaning "nothing re-sent": the
+		// re-send is heldSeq - 1, so a withheld first notification has no
+		// earlier number to re-send, and the arm leaves ResentSeq zero.
 		if o.dropApplied && o.resendOnDrop && !o.resendDone && o.heldSeq > 1 {
 			o.resendDone = true
 			o.resentSeq = o.heldSeq - 1

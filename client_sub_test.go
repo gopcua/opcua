@@ -429,3 +429,37 @@ func TestSeqAlreadyDelivered(t *testing.T) {
 		})
 	}
 }
+
+// TestAdvanceSeqNeverMovesBackwards checks the watermark rule the republish
+// walk applies to the number a Republish returned: a Publish still in
+// flight when the publish loop paused may have delivered a number past the
+// ones the walk fills in behind it, so the walk must not move the watermark
+// back to a republished number below it -- a later re-send of the higher
+// number would then pass the already-delivered check and be delivered
+// twice.
+func TestAdvanceSeqNeverMovesBackwards(t *testing.T) {
+	tests := []struct {
+		name        string
+		lastSeq     uint32
+		republished uint32
+		wantLastSeq uint32
+		wantNextSeq uint32
+	}{
+		{"republished number below the watermark", 7004, 7003, 7004, 7005},
+		{"republished number far below the watermark", 7004, 7002, 7004, 7005},
+		{"republished number equal to the watermark", 7004, 7004, 7004, 7005},
+		{"republished number ahead moves the watermark", 7003, 7004, 7004, 7005},
+		{"nothing delivered yet", 0, 1, 1, 2},
+		{"republished number below the watermark at the wrap", 2, 0xffffffff, 2, 3},
+		{"republished number ahead across the wrap", 0xfffffffe, 3, 3, 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := &Subscription{lastSeq: tt.lastSeq, nextSeq: tt.lastSeq + 1}
+			sub.advanceSeq_NeedsSubMuxLock(tt.republished)
+			require.Equal(t, tt.wantLastSeq, sub.lastSeq)
+			require.Equal(t, tt.wantNextSeq, sub.nextSeq)
+		})
+	}
+}

@@ -1,7 +1,8 @@
 //go:build conformance
 
 // A client does not hand the application a notification the server has
-// already delivered. OPC 10000-4 §5.14.1.4 identifies a notification by its
+// already delivered when it re-sends it in answer to a Publish. OPC
+// 10000-4 §5.14.1.4 identifies a notification by its
 // sequence number, and §5.14.6's Republish service returns exactly the
 // notification a sequence number names, so the pair of subscription and
 // sequence number is a notification's identity: a client that delivers the
@@ -40,6 +41,11 @@
 // The reference stacks were not read. What would settle each is whether it
 // keeps, per subscription, the sequence numbers it has already delivered
 // and drops a repeat before the application's callback.
+//
+// The republish walk's own ordering, a watermark that must not move
+// backwards when it restores a number below one an in-flight Publish
+// delivered, would need a new fixture arm to score and is out of scope
+// here; a unit test in client_sub_test.go covers the rule instead.
 //
 // gopcua passes this row. The defect was measured on main 55151a8:
 // handleNotification_NeedsSubMuxLock (client_sub.go) logged "Data loss?" on
