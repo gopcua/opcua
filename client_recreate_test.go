@@ -1,5 +1,12 @@
 package opcua
 
+// Tests for the interaction between the recreate path a reconnect takes
+// (client_sub.go recreateSubscription, which registers the replacement and
+// restores its monitored items) and the publish loop's notification path
+// (client_sub.go notifySubscription). The stub client in client_sub_test.go
+// answers the requests that path sends, so the tests drive the real recreate
+// code without a server.
+
 import (
 	"context"
 	"testing"
@@ -108,22 +115,52 @@ func TestRecreatePublishTimeout(t *testing.T) {
 		c.publishTimeout(), sub.publishTimeout())
 }
 
-// recreateResponderWithDelay is recreateResponderWithCounts with a delay on
-// the CreateSubscription answer, which holds open the window in which
-// recreate_create writes the subscription's fields.
-func recreateResponderWithDelay(newSubID uint32, delay time.Duration) func(ua.Request, func(ua.Response) error) error {
-	respond := recreateResponderWithCounts(newSubID, 200, 1000, 10, ua.StatusOK)
+// blockingRecreateResponder answers the DeleteSubscriptions, CreateSubscription
+// and CreateMonitoredItems requests recreateSubscription sends, assigning the
+// replacement subscription the revised counts a real server sends back. On the
+// CreateSubscription request it closes parked and holds the answer back until
+// release is closed, which parks the recreate right before recreate_create
+// writes the subscription's fields and hands the test the moment that write
+// happens.
+func blockingRecreateResponder(newSubID uint32, parked, release chan struct{}) func(ua.Request, func(ua.Response) error) error {
 	return func(req ua.Request, h func(ua.Response) error) error {
-		if _, ok := req.(*ua.CreateSubscriptionRequest); ok {
-			time.Sleep(delay)
+		switch req := req.(type) {
+		case *ua.DeleteSubscriptionsRequest:
+			return h(&ua.DeleteSubscriptionsResponse{
+				ResponseHeader: &ua.ResponseHeader{},
+				Results:        []ua.StatusCode{ua.StatusOK},
+			})
+
+		case *ua.CreateSubscriptionRequest:
+			close(parked)
+			<-release
+			return h(&ua.CreateSubscriptionResponse{
+				ResponseHeader:            &ua.ResponseHeader{},
+				SubscriptionID:            newSubID,
+				RevisedPublishingInterval: 200, // ms
+				RevisedLifetimeCount:      1000,
+				RevisedMaxKeepAliveCount:  10,
+			})
+
+		case *ua.CreateMonitoredItemsRequest:
+			res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
+			for i := range req.ItemsToCreate {
+				res.Results = append(res.Results, &ua.MonitoredItemCreateResult{
+					StatusCode:      ua.StatusOK,
+					MonitoredItemID: uint32(i + 1),
+				})
+			}
+			return h(res)
+
+		default:
+			return ua.StatusBadServiceUnsupported
 		}
-		return respond(req, h)
 	}
 }
 
-// dataNotification is the NotificationMessage a Publish response carries:
-// one data change whose value is its own sequence number, the shape
-// notifySubscription hands to the application's callback.
+// dataNotification is the NotificationMessage (OPC 10000-4 §7.25) a Publish
+// response carries: one data change whose value is its own sequence number,
+// the shape notifySubscription hands to the application's callback.
 func dataNotification(seq uint32) *ua.NotificationMessage {
 	return &ua.NotificationMessage{
 		SequenceNumber: seq,
@@ -140,56 +177,40 @@ func dataNotification(seq uint32) *ua.NotificationMessage {
 	}
 }
 
-// TestRecreateSubscriptionRacesNotifySubscription guards the defect
-// measured once under -race on main 2b3714c: recreate_create wrote
-// Subscription.SubscriptionID (subscription.go) while notifySubscription
-// (client_sub.go) read it without holding subMux, so the two goroutines
-// the reconnect produces -- the reconnect state machine that runs
-// recreateSubscription, and the publish loop that runs notifySubscription
-// once it has handled a Publish response -- reached the same field with
-// nothing to order them. Both sides take subMux now; a change that drops
-// it from the reader side again is what this test is here to catch.
+// TestRecreateSubscriptionRacesNotifySubscription guards the subscription id
+// a notification is reported with. The subscriptionId of a Publish response
+// identifies the subscription the notification belongs to (OPC 10000-4
+// §5.14.5 Publish), and a reconnect recreates a subscription -- replacing
+// that id under subMux -- while the publish loop may be reporting a
+// notification, so notifySubscription has to read it under the same lock.
+// The test drives both paths against one subscription at once and fails
+// under -race if the read side stops taking the lock.
 //
 // Run it with -race:
 //
-//	go test -race -run TestRecreateSubscriptionRacesNotifySubscription -count=3 -timeout 300s .
+//	go test -race -run TestRecreateSubscriptionRacesNotifySubscription -count=20 -timeout 300s .
 //
-// What to look for: a "WARNING: DATA RACE" whose write is
-// (*Subscription).recreate_create at subscription.go, on
-// s.SubscriptionID, and whose previous read is (*Client).notifySubscription
-// at client_sub.go, on sub.SubscriptionID. Writes to sub.lastSeq and
-// sub.nextSeq from the same recreate may be reported too
-// (sendRepublishRequests touches them as well); that is the same defect,
-// not a second one.
-//
-// On today's main the plain scripted reconnect no longer reaches this pair:
-// the publish loop is parked by the level-based pause of pull request #947
-// (commit 79fa869, closing issue #895's lost pause) before the reconnect
-// state machine starts, and #957 kept a resume during a failed publish from
-// un-parking it, so no publish response is handled while
-// recreateSubscription runs. The pair itself is unchanged on 55151a8, and
-// it stays reachable through the public API: Subscribe calls
-// resumeSubscriptions unconditionally, so an application that subscribes
-// while a reconnect is mid-restore un-parks the publish loop beside the
-// recreate.
-//
-// Without -race this test passes: a data race has no observable of its own
-// here, which is why the race detector is the instrument. The assertions
-// only check that the scenario ran, so a silent breakage of the recreate is
-// still noticed.
+// A report is a "WARNING: DATA RACE" pairing the write at
+// (*Subscription).recreate_create (subscription.go, on s.SubscriptionID)
+// with the read at (*Client).notifySubscription (client_sub.go, on
+// sub.SubscriptionID). Writes to sub.lastSeq and sub.nextSeq from the same
+// recreate may be reported too (sendRepublishRequests touches them as well);
+// that is the same defect, not a second one.
 func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 	c, err := NewClient("opc.tcp://example.com:4840")
 	require.NoError(t, err)
 
-	// The CreateSubscription answer is held open briefly so the write to
-	// SubscriptionID lands inside a window the reader below is driven
-	// through. The race is reported whatever the wall-clock overlap turns
-	// out to be: the read and the write share no lock, so they are
-	// unordered in the happens-before sense whenever both goroutines reach
-	// them.
-	stub := &stubClient{send: recreateResponderWithDelay(4711, 50*time.Millisecond)}
+	// The responder parks the CreateSubscription answer on release, so the
+	// test controls when the SubscriptionID write happens, and the reader
+	// below runs across the whole window: a read that takes no lock is
+	// unordered against that write, so the race detector reports the pair on
+	// every run, whatever the wall-clock overlap turns out to be.
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	stub := &stubClient{send: blockingRecreateResponder(4711, parked, release)}
 	sub := newTestSubscription(t, c, stub, 1)
-	sub.Notifs = make(chan *PublishNotificationData, 4096)
+	notifs := make(chan *PublishNotificationData, 16)
+	sub.Notifs = notifs
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -205,21 +226,35 @@ func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 	}()
 
 	// Goroutine B is the publish loop's reader: notifySubscription, driven
-	// until the recreate has finished. The channel is drained by the buffer
-	// alone -- the loop is bounded by the recreate's own completion -- so
-	// nothing here can block or run unbounded.
-	deadline := time.After(10 * time.Second)
-	for {
-		c.notifySubscription(ctx, sub, dataNotification(2))
-		select {
-		case <-done:
-			// The recreate succeeded: the replacement is registered under
-			// the id the scripted answer assigned it.
-			require.Equal(t, []uint32{4711}, c.SubscriptionIDs())
-			return
-		case <-time.After(500 * time.Microsecond):
-		case <-deadline:
-			t.Fatal("the recreate never finished, so the reader was driven against nothing")
+	// from before the recreate parks until it has finished. Each round
+	// drains the notification it produced so the channel cannot fill up
+	// and block the loop.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			c.notifySubscription(ctx, sub, dataNotification(2))
+			select {
+			case <-notifs:
+			default:
+			}
 		}
-	}
+	}()
+
+	// Park the recreate right before the SubscriptionID write, then release
+	// it: the write lands while the reader is in flight.
+	<-parked
+	close(release)
+
+	<-done
+	<-readDone
+
+	// The recreate succeeded: the replacement is registered under the id
+	// the scripted answer assigned it.
+	require.Equal(t, []uint32{4711}, c.SubscriptionIDs())
 }
