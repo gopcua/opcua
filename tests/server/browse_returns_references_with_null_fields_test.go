@@ -16,9 +16,9 @@
 // carries a null TypeDefinition and is still returned. The null values
 // themselves are the encoding row's clause, OPC 10000-6 §5.1.2 Table 1:
 // every built-in type has one, and a null field is encoded as that
-// value, not skipped. gopcua does not have the behaviour yet: measured 2026-12-01
-// with go test -count=3 -tags=conformance -run
-// TestBrowseReturnsReferencesWithNullFields ./tests/server/, which
+// value, not skipped. Before the fix, measured 2026-12-01 with
+// go test -count=3 -tags=conformance -run
+// TestBrowseReturnsReferencesWithNullFields ./tests/server/, the row
 // logged the known bug three times over - the Browse of server/
 // namespace_node.go dropped the method reference at the nil-field check
 // that an encoder fixed since opcua #956 had left without a reason; it
@@ -191,7 +191,8 @@ func addBrowseNamespace(srv *server.Server) *server.NodeNameSpace {
 	return ns
 }
 
-// browseContainer sends the container node's Browse request and returns its references, or the reason none arrived.
+// browseContainer sends the container node's Browse request and
+// returns its references, or the reason none arrived.
 func browseContainer(ctx context.Context, c *opcua.Client, ns uint16) ([]*ua.ReferenceDescription, string) {
 	res, err := c.Browse(ctx, &ua.BrowseRequest{
 		View: &ua.ViewDescription{ViewID: ua.NewTwoByteNodeID(0)},
@@ -218,7 +219,8 @@ func browseContainer(ctx context.Context, c *opcua.Client, ns uint16) ([]*ua.Ref
 	return res.Results[0].References, ""
 }
 
-// methodRefWellFormed returns "" if r is the method reference the row scores, or the reason it is not.
+// methodRefWellFormed returns "" if r is the method reference the row
+// scores, or the reason it is not.
 func methodRefWellFormed(r *ua.ReferenceDescription, ns uint16) string {
 	if r == nil {
 		return "the method reference did not come back at all"
