@@ -1316,9 +1316,10 @@ func TestVariantValueHelpers(t *testing.T) {
 }
 
 func TestDecodeInvalidType(t *testing.T) {
-	// OPC 10000-6 §5.2.2.16: type ids above 31 are not valid and the
-	// decoder shall report an error. BadDecodingError is the error the
-	// same clause names for a malformed Variant.
+	// A type id above 31 is invalid, and the decoder reports it wrapped in
+	// StatusBadDecodingError, which errors.Is finds. That rule is
+	// gopcua's own; OPC 10000-6 §5.2.2.16 says nothing about ids above
+	// the unassigned range.
 	tests := []struct {
 		name string
 		b    []byte
@@ -1348,11 +1349,13 @@ func TestDecodeInvalidType(t *testing.T) {
 }
 
 func TestDecodeUnassignedTypeIDs(t *testing.T) {
-	// OPC 10000-6 §5.2.2.16: built-in type ids 26 through 31 are not
-	// assigned. Decoders shall accept them and assume the value is a
-	// ByteString or an array of ByteStrings; encoders shall not use them.
-	// The decoded variant therefore carries the ByteString type id, so a
-	// re-encode stays within the ids the clause allows encoders to use.
+	// OPC 10000-6 §5.2.2.16: "The built-in Type Ids 26 through 31 are not
+	// currently assigned but may be used in the future. Decoders shall
+	// accept these IDs, assume the Value contains a ByteString or an array
+	// of ByteStrings and pass both onto the application. Encoders shall not
+	// use these IDs." The decoded variant therefore carries the ByteString
+	// type id, so a re-encode stays within the ids the clause allows
+	// encoders to use.
 	tests := []struct {
 		name string
 		b    []byte

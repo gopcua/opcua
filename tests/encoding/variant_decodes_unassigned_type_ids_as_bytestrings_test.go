@@ -4,14 +4,17 @@
 // specification has not assigned - 26 through 31 - decodes as a ByteString,
 // and a type id above 31 is rejected.
 //
-// OPC 10000-6 §5.2.2.16 Variant: type ids 26 through 31 are not assigned to
-// a type, but a decoder shall accept them and assume the value is a
-// ByteString or an array of ByteStrings; an encoder shall not use them; a
-// type id greater than 31 is invalid. The clause gives the decoder a value
-// to hand back and the encoder a prohibition, and the two together decide
-// what re-encoding a decoded packet may do: the decoded Variant carries the
-// ByteString type id 15 rather than the id on the wire, so re-encoding it
-// uses the id an encoder is allowed to use and never writes 26 through 31.
+// OPC 10000-6 §5.2.2.16 Variant: "The built-in Type Ids 26 through 31 are
+// not currently assigned but may be used in the future. Decoders shall
+// accept these IDs, assume the Value contains a ByteString or an array of
+// ByteStrings and pass both onto the application. Encoders shall not use
+// these IDs." A type id greater than 31 is invalid; that rule is gopcua's
+// own, and the clause says nothing about ids above the unassigned range.
+// The clause gives the decoder a value to hand back and the encoder a
+// prohibition, and the two together decide what re-encoding a decoded
+// packet may do: the decoded Variant carries the ByteString type id 15
+// rather than the id on the wire, so re-encoding it uses the id an encoder
+// is allowed to use and never writes 26 through 31.
 // This row requires that choice - the value the packet carried, kept, and
 // re-encoded under 15 - rather than leaving it open, because a decoder that
 // kept the wire id and an encoder that copied it would hand back bytes the
@@ -46,12 +49,14 @@
 // probe's Variant is then re-encoded and the bytes compared to the literal
 // ByteString packet: the row does not take gopcua's own encoding as a
 // yardstick anywhere, so a decoder and encoder that agreed on the wire id 26
-// could not pass it. The row also decodes ids 32 and 63 and requires an
-// error, not a panic; it deliberately does not require a particular status
-// for them - the clause calls the packet invalid and names no error, and the
-// detail line reports what the decoder raised. It does not cover every id in
-// the range: 26 and 31 are the ends, and the array probe's id is arbitrary
-// within it.
+// could not pass it. The array probe is decoded but not re-encoded: a decoded
+// array of ByteStrings currently re-encodes without its elements, a separate
+// bug on main that will be fixed in its own change. The row also decodes ids
+// 32 and 63 and requires an error, not a panic; it deliberately does not
+// require a particular status for them - gopcua calls the packet invalid,
+// the clause names no error for it, and the detail line reports what the
+// decoder raised. It does not cover every id in the range: 26 and 31 are the
+// ends, and the array probe's id is arbitrary within it.
 //
 // No reference stack was read for this row; the packets and the re-encoded
 // bytes are written out in this file, from §5.2.2.16's own rule and the
@@ -194,11 +199,11 @@ func TestVariantDecodesUnassignedTypeIDsAsByteStrings(t *testing.T) {
 		case panicked != "":
 			accepted = false
 			detail += fmt.Sprintf("\n    mask %02x                             panicked (%s), where "+
-				"§5.2.2.16 calls the id invalid and a decoder must not crash on it", id, panicked)
+				"gopcua calls the id invalid and a decoder must not crash on it", id, panicked)
 		case err == nil:
 			accepted = false
 			detail += fmt.Sprintf("\n    mask %02x                             decoded, where "+
-				"§5.2.2.16 calls ids above 31 invalid", id)
+				"gopcua rejects ids above 31 as invalid", id)
 		default:
 			detail += fmt.Sprintf("\n    mask %02x                             rejected with %v",
 				id, err)
@@ -210,8 +215,9 @@ func TestVariantDecodesUnassignedTypeIDsAsByteStrings(t *testing.T) {
 		// the words the failure arms below share.
 		accepts = "§5.2.2.16 says a decoder shall accept type ids 26 through 31 " +
 			"and assume the value is a ByteString or an array of ByteStrings"
-		// rejects is the clause's requirement for the ids above the range.
-		rejects = "§5.2.2.16 calls any type id greater than 31 invalid"
+		// rejects is gopcua's own rule for the ids above the range; the
+		// clause does not name one.
+		rejects = "gopcua rejects any type id greater than 31 as invalid"
 	)
 	switch {
 	case accepted:
