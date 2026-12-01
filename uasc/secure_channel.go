@@ -954,16 +954,13 @@ func clientNonce(cfg *Config, algo *uapolicy.EncryptionAlgorithm) ([]byte, error
 func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChannelResponse, requestType ua.SecurityTokenRequestType, localNonce []byte, instance *channelInstance) (err error) {
 	debug.Printf("sc.handleOpenSecureChannelResponse")
 
-	// A renewal creates a new SecurityToken for an existing SecureChannel
-	// (OPC 10000-4 §5.6.2), so its answer carries the open channel's id;
-	// one that carries another id would file the new instance under a
-	// bucket no arriving chunk is looked up in, and the channel would run
-	// on the old token until it expires. Refuse it with
-	// Bad_SecureChannelIdInvalid, the status for a SecureChannelId that is
-	// not the channel's, before the response can replace any state.
+	// A RENEW is for the existing SecureChannel (OPC 10000-4 §5.6.2),
+	// so the response carries its ChannelID; one that names another
+	// channel is refused with ua.StatusBadSecureChannelIDInvalid: "The
+	// specified secure channel is no longer valid."
 	if requestType == ua.SecurityTokenRequestTypeRenew && resp.SecurityToken.ChannelID != instance.secureChannelID {
 		return errors.Errorf(
-			"sechan: Bad_SecureChannelIdInvalid: renewal of SecureChannelID=%d answered with ChannelID=%d: %w",
+			"sechan: renewal of SecureChannelID=%d answered with ChannelID=%d: %w",
 			instance.secureChannelID, resp.SecurityToken.ChannelID, ua.StatusBadSecureChannelIDInvalid,
 		)
 	}
