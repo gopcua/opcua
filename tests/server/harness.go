@@ -27,7 +27,12 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"net"
 	"time"
 
@@ -227,4 +232,32 @@ func freePort() (int, string) {
 		return 0, fmt.Sprintf("release port: %v", err)
 	}
 	return port, ""
+}
+
+// mintArmCert mints one self-signed RSA key and X.509 certificate in
+// memory, for the common name it is given. The rows whose arms speak a
+// secure policy mint their certificates with it, nothing on disk, and every
+// run mints its own. It is the same shape as the securitypolicy package's
+// mintCert, held here because more than one row calls it. It returns the
+// key, the DER certificate, and "" - or, when the minting failed, the
+// reason the run cannot be scored: a minting failure comes from the
+// environment's random source, not from gopcua, so it is a decline.
+func mintArmCert(commonName string) (key *rsa.PrivateKey, cert []byte, why string) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, fmt.Sprintf("generate an RSA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature |
+			x509.KeyUsageKeyEncipherment | x509.KeyUsageDataEncipherment,
+	}
+	cert, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, fmt.Sprintf("create the certificate: %v", err)
+	}
+	return key, cert, ""
 }
