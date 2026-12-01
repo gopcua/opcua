@@ -36,11 +36,11 @@ const (
 
 	// renewTestShortLifetime is the lifetime the grace-window test
 	// issues its first token with: the grace window that lifetime buys
-	// - 25 % on top of it, 500 ms here (OPC 10000-4 §5.5.2.1) - is wide
-	// enough to assert a message under the expired token inside it,
+	// - 25 % on top of it, 1000 ms here (OPC 10000-4 §5.5.2.1) - is wide
+	// enough to assert a message under the expired token well inside it,
 	// while the token's instance is still dropped within the test's
 	// bound once the window closes.
-	renewTestShortLifetime = uint32(2000)
+	renewTestShortLifetime = uint32(4000)
 )
 
 // newServerRenewTestChannel builds a server-kind SecureChannel over a real
@@ -285,11 +285,17 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 	lifetime := time.Duration(renewTestShortLifetime) * time.Millisecond
 	grace := lifetime / 4
 
-	issuedAt := time.Now()
 	nonce0 := newNonce()
 	resp0, err := openSecureChannel(t, s, clientTCP, clientVerify, ua.SecurityTokenRequestTypeIssue, nonce0, renewTestShortLifetime)
 	require.NoError(t, err, "the ISSUE exchange failed")
 	token0 := symmetric(nonce0, resp0.ServerNonce)
+
+	// The window is anchored on the token's own CreatedAt (OPC 10000-6
+	// §6.7.2.3), the instant the server stamped it - not on a time.Now()
+	// taken around the exchange, which the exchange itself can outlast -
+	// and the expiration timer the handler arms off the same instant
+	// drops the token at CreatedAt + 125 % of its lifetime.
+	createdAt := resp0.SecurityToken.CreatedAt
 
 	nonce1 := newNonce()
 	resp1, err := openSecureChannel(t, s, clientTCP, clientVerify, ua.SecurityTokenRequestTypeRenew, nonce1, renewTestLongLifetime)
@@ -307,21 +313,139 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 	// Inside the old token's grace window - after its lifetime has
 	// passed but within the 25 % granted on top - a message under it
 	// still verifies, and so does one under the renewed token. The
-	// check sits in the middle of the window: past the token's
-	// lifetime, clear of the window's end.
-	time.Sleep(time.Until(issuedAt.Add(lifetime + grace/2)))
+	// check sits in the middle of the window: with a lifetime of 4 s
+	// the window is 1000 ms wide, so the middle is clear of both edges
+	// by 500 ms, past the token's lifetime and clear of the window's
+	// end alike.
+	time.Sleep(time.Until(createdAt.Add(lifetime + grace/2)))
 	require.True(t, verifies(msg0), "a message secured with the previous token was rejected inside its grace window (OPC 10000-6 §6.7.4)")
 	require.True(t, verifies(msg1), "a message secured with the renewed token was rejected")
 
-	// Once the old token's grace window is over, its instance is
-	// dropped: the bucket holds the renewed token only, and a message
-	// under the old token no longer verifies.
+	// Once the old token's grace window is over - checked at a point
+	// well past its end, clear of the edges - its instance is dropped:
+	// the bucket holds the renewed token only, and a message under the
+	// old token no longer verifies.
+	time.Sleep(time.Until(createdAt.Add(lifetime + grace + grace/2)))
 	require.Eventually(t, func() bool {
 		return len(s.getInstancesBySecureChannelID(renewTestChannelID)) == 1
 	}, 5*time.Second, 20*time.Millisecond, "the previous token's instance was not dropped after its grace window, so the bucket grows without bound")
 
 	require.False(t, verifies(msg0), "a message secured with a token past its grace window still verifies")
 	require.True(t, verifies(msg1), "a message secured with the renewed token stopped verifying after the old token expired")
+}
+
+// TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521 pins the
+// client half of the token renewal: OPC 10000-4 §5.5.2.1 - "Clients should
+// request a new SecurityToken after 75 % of its lifetime has elapsed" -
+// and the renewal timer must keep that instant whole, fraction included.
+// A whole-second deadline rounds every lifetime below ~1.33 s down to zero,
+// so the client renews at once; every renewed token comes back just as
+// short-lived, so it renews again on the spot - a renewal storm. The test
+// drives handleOpenSecureChannelResponse, the function the dispatcher
+// reaches off the OPN response, on a client-kind channel over a real TCP
+// pair, then watches the wire: nothing but a renewal makes the client send
+// an OPN, so none may appear before 75 % of a ~1 s token's lifetime has
+// passed, and the one that appears after it must be a RENEW.
+func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) {
+	const (
+		channelID = uint32(100)
+		tokenID   = uint32(200)
+
+		// renewTestClientLifetime is ~1 s: short enough to sit below the
+		// ~1.33 s threshold a whole-second renewal deadline rounds down
+		// to zero, long enough that its 75 % deadline keeps the wire
+		// quiet through most of the token's lifetime.
+		renewTestClientLifetime = 1000 * time.Millisecond
+	)
+
+	serverTCP, clientTCP := newTestTCPConnPair(t)
+	t.Cleanup(func() { _ = serverTCP.Close() })
+	t.Cleanup(func() { _ = clientTCP.Close() })
+
+	uacpConn, err := uacp.NewConn(clientTCP, &uacp.Acknowledge{
+		ReceiveBufSize: 64 * 1024,
+		SendBufSize:    64 * 1024,
+		MaxMessageSize: 2 * 1024 * 1024,
+		MaxChunkCount:  512,
+	})
+	require.NoError(t, err)
+
+	s, err := NewSecureChannel("opc.tcp://localhost", uacpConn, &Config{
+		SecurityPolicyURI: ua.SecurityPolicyURINone,
+		SecurityMode:      ua.MessageSecurityModeNone,
+		// The requested lifetime sits above the revised one, so
+		// handleOpenSecureChannelResponse does not clamp the revised
+		// lifetime down, and the request timeout lets the renewal this
+		// test leaves in flight give up soon after the run is over.
+		Lifetime:       renewTestLongLifetime,
+		RequestTimeout: 500 * time.Millisecond,
+	}, make(chan error, 1))
+	require.NoError(t, err)
+
+	// Stop the renewal and expiration timers once the run is over.
+	t.Cleanup(func() { close(s.closing) })
+
+	// The token a server hands the client for an OPN with a ~1 s
+	// lifetime: handleOpenSecureChannelResponse arms the renewal timer
+	// off its revisedLifetime, and the timer can only be armed after
+	// issuedAt, so no renewal may legitimately show up before issuedAt
+	// + 75 % of the lifetime.
+	issuedAt := time.Now()
+	instance := newChannelInstance(s)
+	s.openingInstance = instance
+	issued := &ua.OpenSecureChannelResponse{
+		ResponseHeader: &ua.ResponseHeader{
+			Timestamp:          issuedAt,
+			RequestHandle:      1,
+			ServiceDiagnostics: &ua.DiagnosticInfo{},
+			StringTable:        []string{},
+			AdditionalHeader:   ua.NewExtensionObject(nil),
+		},
+		ServerProtocolVersion: 0,
+		SecurityToken: &ua.ChannelSecurityToken{
+			ChannelID:       channelID,
+			TokenID:         tokenID,
+			CreatedAt:       issuedAt,
+			RevisedLifetime: uint32(renewTestClientLifetime / time.Millisecond),
+		},
+		ServerNonce: nil,
+	}
+	require.NoError(t, s.handleOpenSecureChannelResponse(issued, nil, instance), "handling the OPN response failed")
+	// open() clears the OPN vehicle once the exchange completes; a
+	// RENEW's open() refuses to run with it still set.
+	s.openingInstance = nil
+
+	// Nothing but a renewal makes the client write to the wire, so the
+	// wire staying quiet this far into the token's lifetime - 70 % of
+	// it, short of the 75 % deadline - scores the wait. A whole-second
+	// deadline sends the RENEW here at once.
+	require.NoError(t, serverTCP.SetReadDeadline(time.Now().Add(7*renewTestClientLifetime/10)))
+	_, err = serverTCP.Read(make([]byte, 1))
+	require.Error(t, err, "the client sent something before 75 % of the token's lifetime had passed (OPC 10000-4 §5.5.2.1)")
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "reading past the deadline must report a network error")
+	require.True(t, netErr.Timeout(), "the wire went quiet for the wrong reason: %v", err)
+
+	// Past the 75 % deadline the client asks for a new token: an OPN
+	// RENEW arrives, and no earlier than the deadline.
+	result := readChunksUntilFinal(serverTCP)
+	require.NoError(t, result.err, "the client's RENEW did not arrive")
+	require.Len(t, result.chunks, 1, "the RENEW came as more than one chunk")
+
+	m := new(MessageChunk)
+	_, err = m.Decode(result.chunks[0])
+	require.NoError(t, err, "decode the RENEW's chunk headers")
+	require.Equal(t, MessageTypeOpenSecureChannel, m.MessageType, "the client sent %s, want OPN", m.MessageType)
+
+	seq := new(SequenceHeader)
+	n, err := seq.Decode(m.Data)
+	require.NoError(t, err, "decode the RENEW's sequence header")
+	_, svc, err := ua.DecodeService(m.Data[n:])
+	require.NoError(t, err, "decode the RENEW's service")
+	req, ok := svc.(*ua.OpenSecureChannelRequest)
+	require.True(t, ok, "the OPN decoded as %T, want an OpenSecureChannel request", svc)
+	require.Equal(t, ua.SecurityTokenRequestTypeRenew, req.RequestType, "the client asked for %v, want a token RENEW (OPC 10000-4 §5.5.2.1)", req.RequestType)
+	require.GreaterOrEqual(t, time.Since(issuedAt), 3*renewTestClientLifetime/4, "the client renewed before 75 % of the token's lifetime had passed (OPC 10000-4 §5.5.2.1)")
 }
 
 // renewTestCertPair mints the server's and the client's in-memory key and
