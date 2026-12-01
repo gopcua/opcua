@@ -430,6 +430,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			}
 
 			if err != nil {
+				s.answerFailedOpen(err)
 				return &MessageBody{Err: err}
 			}
 
@@ -559,6 +560,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 				err := s.handleOpenSecureChannelRequest(reqID, req)
 				if err != nil {
 					debug.Printf("uasc %d/%d: handling %T failed: %v", s.c.ID(), reqID, req, err)
+					s.answerFailedOpen(err)
 					return &MessageBody{Err: err}
 				}
 				return &MessageBody{}
@@ -999,6 +1001,35 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 	return
 }
 
+// answerFailedOpen answers a server channel's failed OpenSecureChannel
+// the only way the transport offers a channel that never opened: the
+// UACP Error message, then the connection's close (OPC 10000-6
+// §7.1.2.5), so the client sees the refusal instead of waiting on a
+// connection the server has abandoned. It does nothing for a client
+// channel, and for a server channel that already holds an active
+// instance - a failed renewal OPN keeps the behaviour it always had.
+// err keeps flowing to the caller either way.
+func (s *SecureChannel) answerFailedOpen(err error) {
+	if s.kind != server || s.hasActiveInstance() {
+		return
+	}
+	code := ua.StatusBadTCPInternalError
+	var status ua.StatusCode
+	if errors.As(err, &status) {
+		code = status
+	}
+	s.c.SendError(code)
+	s.c.Close()
+}
+
+// hasActiveInstance reports whether the channel has completed an
+// OpenSecureChannel and holds the instance it opened.
+func (s *SecureChannel) hasActiveInstance() bool {
+	s.instancesMu.Lock()
+	defer s.instancesMu.Unlock()
+	return s.activeInstance != nil
+}
+
 func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Request) error {
 	debug.Printf("handleOpenSecureChannelRequest: Got OPN Request\n")
 
@@ -1021,10 +1052,11 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return ua.StatusBadProtocolVersionUnsupported
 	}
 
-	// Part 6.7.4: The AuthenticationToken should be nil. ???
-	if req.RequestHeader.AuthenticationToken.IntID() != 0 {
-		return ua.StatusBadSecureChannelTokenUnknown
-	}
+	// The AuthenticationToken of an OpenSecureChannel request should
+	// be null (OPC 10000-6 §6.7.4), but a client that reconnects while
+	// its session is live may send the session's token instead, and
+	// the server does not use it for anything here, so any value is
+	// accepted.
 
 	s.cfg.Lifetime = req.RequestedLifetime
 	s.cfg.SecurityMode = req.SecurityMode

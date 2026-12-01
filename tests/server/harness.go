@@ -27,6 +27,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -34,6 +35,8 @@ import (
 	"github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
+	"github.com/gopcua/opcua/uacp"
+	"github.com/gopcua/opcua/uasc"
 )
 
 // respond is how long a call that does no I/O, or one loopback round
@@ -210,6 +213,97 @@ func (h *harness) expectNotification(want int32) string {
 				"arrived within %v; a write that returns by not notifying has not fixed anything",
 				respond)
 		}
+	}
+}
+
+// dialOPNPeer dials the fixture server's endpoint and completes the UACP
+// HEL/ACK exchange, which is as far as any client gets before it opens a
+// secure channel. It exists for the rows whose OpenSecureChannel stimulus
+// no in-tree client can produce: gopcua's own client puts a null
+// AuthenticationToken in its OPN (uasc/secure_channel.go:905) and offers a
+// policy the endpoint it chose advertises, where a client that reconnects
+// with a live session may carry the session's token instead, and a client
+// may offer a policy the server has not enabled. It returns the
+// connection, a teardown for it, and "" - or, when a stage failed, the
+// reason the run never reached the point the row is about.
+func dialOPNPeer(endpoint string) (*uacp.Conn, func(), string) {
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	c, err := uacp.Dial(ctx, endpoint)
+	if err != nil {
+		return nil, func() {}, fmt.Sprintf("dial %s: %v", endpoint, err)
+	}
+	return c, func() { _ = c.Close() }, ""
+}
+
+// openSecureChannelRequest returns an OpenSecureChannel request for a
+// channel under SecurityPolicy None, with token as the request header's
+// AuthenticationToken: the shape a server hands a session's client in its
+// CreateSessionResponse (server/session_broker.go:47 mints it as a
+// numeric NodeID), or nil for the null token of a sessionless client.
+func openSecureChannelRequest(token *ua.NodeID) *ua.OpenSecureChannelRequest {
+	return &ua.OpenSecureChannelRequest{
+		RequestHeader: &ua.RequestHeader{
+			AuthenticationToken: token,
+			Timestamp:           time.Now(),
+			RequestHandle:       1,
+			TimeoutHint:         0,
+			AdditionalHeader:    ua.NewExtensionObject(nil),
+		},
+		ClientProtocolVersion: 0,
+		RequestType:           ua.SecurityTokenRequestTypeIssue,
+		SecurityMode:          ua.MessageSecurityModeNone,
+		ClientNonce:           nil,
+		RequestedLifetime:     3600000,
+	}
+}
+
+// sendOPN encodes req as one final OPN chunk under policyURI and writes
+// it to c. The policy the server reads the offer from is the chunk's own
+// asymmetric security header, so that is where policyURI goes; the
+// SecurityMode inside the request body is part of the service request. It
+// returns "" or the reason the request never left.
+func sendOPN(c *uacp.Conn, policyURI string, req *ua.OpenSecureChannelRequest) string {
+	m := &uasc.Message{
+		MessageHeader: &uasc.MessageHeader{
+			Header:                   uasc.NewHeader(uasc.MessageTypeOpenSecureChannel, uasc.ChunkTypeFinal, 0),
+			AsymmetricSecurityHeader: uasc.NewAsymmetricSecurityHeader(policyURI, nil, nil),
+			SequenceHeader:           uasc.NewSequenceHeader(1, 1),
+		},
+		TypeID:  ua.NewFourByteExpandedNodeID(0, ua.ServiceTypeID(req)),
+		Service: req,
+	}
+	b, err := m.Encode()
+	if err != nil {
+		return fmt.Sprintf("encode the OPN chunk: %v", err)
+	}
+	if _, err := c.Write(b); err != nil {
+		return fmt.Sprintf("send the OPN chunk: %v", err)
+	}
+	return ""
+}
+
+// awaitOPNAnswer reads the fixture server's answer to an OPN within
+// respond. It returns the frame the server sent - the whole UACP frame,
+// whose message type is read straight off the wire - and, when that
+// frame was the transport's Error message, its decoded body; or nil for
+// both and the reason nothing was read: io.EOF when the connection
+// closed, which any client can see, or the timeout error when respond
+// passed with the server silent, which no client can see and the OPN
+// rows score.
+func awaitOPNAnswer(c *uacp.Conn) (frame []byte, errf *uacp.Error, err error) {
+	if derr := c.SetDeadline(time.Now().Add(respond)); derr != nil {
+		return nil, nil, fmt.Errorf("set the read deadline: %w", derr)
+	}
+	defer func() { _ = c.SetDeadline(time.Time{}) }()
+	b, rerr := c.Receive()
+	switch {
+	case rerr == nil:
+		return b, nil, nil
+	case errors.As(rerr, &errf):
+		return nil, errf, nil
+	default:
+		return nil, nil, rerr
 	}
 }
 
