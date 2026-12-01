@@ -635,6 +635,9 @@ func (c *Client) publish(ctx context.Context) error {
 		// like - leaves both usable, so slow down and keep publishing
 		// rather than parking the loop, which nothing but a later
 		// Subscribe or reconnect would resume.
+		// res is set only when the server answered with a PublishResponse
+		// body carrying a Bad ServiceResult; a real ServiceFault body
+		// never assigns into it.
 		if res != nil {
 			if res.SubscriptionID == 0 {
 				c.notifyAllSubscriptionsOfError(ctx, err)
@@ -642,6 +645,9 @@ func (c *Client) publish(ctx context.Context) error {
 				c.notifySubscriptionOfError(ctx, res.SubscriptionID, err)
 			}
 		}
+		// The one-second pause is a flat retry on purpose, matching
+		// the Bad_TooManyPublishRequests arm above, so a server that
+		// faults every Publish gets one Publish a second.
 		dlog.Printf("error: continuing publish loop: %s", err)
 		select {
 		case <-ctx.Done():

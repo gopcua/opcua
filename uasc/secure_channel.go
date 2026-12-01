@@ -80,10 +80,9 @@ type MessageBody struct {
 }
 
 // ChannelLost reports whether a service result means the secure channel
-// or the session it carried can no longer be used, so that the client's
-// monitor has to reconnect and its publish loop must park rather than
-// send on the channel again. Every other service-level status is the
-// answer to the request that drew it: Bad_TooManyOperations,
+// or the session it carried can no longer be used by whoever sent the
+// request that drew it. Every other service-level status is the answer
+// to that request alone: Bad_TooManyOperations,
 // Bad_ServiceUnsupported, Bad_UserAccessDenied and their like leave the
 // channel exactly as it was.
 func ChannelLost(code ua.StatusCode) bool {
