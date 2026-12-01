@@ -28,8 +28,10 @@
 // which is the relation between the dimensions and that length; this row is
 // the type-id field of the encoding mask, and its array probes travel the
 // fields those two rows keep honest. The three are neighbours of each other
-// and of nothing else in this directory: the datetime rows read §5.2.2.5 and
-// the three nil-value rows,
+// and of nothing else in this directory but
+// variant_rejects_more_dimensions_than_the_message_can_hold_test.go,
+// which is the remaining Variant row here: the datetime rows read §5.2.2.5
+// and the three nil-value rows,
 // reference_description_with_nil_fields_encodes_test.go among them, read
 // §5.1.2 Table 1 - clauses about other types. gopcua did not do any of this
 // until the change that carries this row; it passes since.

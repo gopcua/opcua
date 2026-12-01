@@ -153,7 +153,7 @@ func (m *Variant) decode(b []byte, depth int) (int, error) {
 	}
 	typ, ok := variantTypeIDToType[m.Type()]
 	if !ok {
-		return buf.Pos(), fmt.Errorf("invalid type id %d: %w", m.Type(), StatusBadDecodingError)
+		return buf.Pos(), errors.Errorf("invalid type id %d: %w", m.Type(), StatusBadDecodingError)
 	}
 
 	// read single value and return
