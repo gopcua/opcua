@@ -548,9 +548,9 @@ func TestVariant(t *testing.T) {
 // TestVariantByteStringArrayRoundTrip decodes the literal bytes of a
 // Variant holding an array of ByteStrings and requires Encode to return
 // the same bytes. The variants come off the wire because NewVariant
-// rejects an array whose ByteString elements differ in length or contain
-// a nil, while the encoding carries both, so a decoded value is the only
-// route to the encoder for them.
+// rejects an array whose ByteString elements differ in length (a nil
+// among non-empty elements is one such case), while the encoding carries
+// them, so a decoded value is the only route to the encoder for them.
 func TestVariantByteStringArrayRoundTrip(t *testing.T) {
 	tests := []struct {
 		name string
