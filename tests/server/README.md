@@ -43,9 +43,11 @@ This package has three pieces of machinery of its own:
 - **A raw UACP peer scores the opening exchange.** The two OpenSecureChannel
   rows need a client that sends what no in-tree client sends: an OPN
   carrying a live session's AuthenticationToken (gopcua's client always
-  sends a null one, uasc/secure_channel.go:905), or an OPN offering a
-  policy the server has not enabled (gopcua's client offers one the
-  endpoint advertises). The row supplies its own raw half - `dialOPNPeer`
+  sends a null one, minted by `newRequestMessage` in
+  `uasc/secure_channel_instance.go`), or a malformed OPN - one whose
+  asymmetric security header names a security policy but carries no
+  sender certificate, the certificate that header requires (gopcua's
+  client always sends a well-formed one). The row supplies its own raw half - `dialOPNPeer`
   in harness.go dials the endpoint and completes the HEL/ACK exchange,
   and the row writes its OPN chunk by hand - so the server under test is
   still the in-tree production server, and what the raw half reads back
@@ -152,7 +154,7 @@ One constant stands per row below, declared inside its test function.
 | `client_keeps_working_across_token_renewals_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-16, 17.1s, all three policy arms). It exists to catch a secure channel change that passes every other row and every unit test: an expiry keyed by the secure channel id instead of the token id empties the very bucket the chunk dispatch reads, and because the in-tree server answers each renewal with the same TokenId, the wipe takes the renewed token too — every response after an expiry is then dropped until the next renewal. Measured with that mutant applied: every arm's Read at the first expiry fails, `EOF` on this tree, `StatusBadTimeout` on one that drops silently instead of closing. |
 | `delete_monitored_items_on_a_deleted_subscription_answers_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-26, 0.09s, without `-race`; this machine has no C toolchain for it). It exists to catch the two crashes its header describes, both measured with the tree this branch started from: `CreateSubscription` with a requested interval of 0 dies in `panic: non-positive interval for NewTicker`, and `DeleteMonitoredItems` on a deleted subscription's item dies in the nil dereference at the unknown-id branch. Its delivery checks score delivery and not bytes, like the write-half rows'; no encoding row exists for them to name either. |
 | `open_secure_channel_with_a_session_token_answers_test.go` | no constant; landed with the fix that stopped uasc rejecting an OPN whose RequestHeader carries a non-null AuthenticationToken (uasc/secure_channel.go). Measured before the fix, on the tree this branch started from: silence - the read of the answer timed out at respond, 3 of 3 runs. |
-| `refused_open_secure_channel_is_answered_test.go` | no constant; landed with the fix that answers a refused OPN with the UACP Error message and the connection's close (uasc/secure_channel.go). Measured before the fix: the same silence, 3 of 3 runs. The row pins the fix's choice of the transport's Error message over a ServiceFault; the client half of the same exchange is held in `../reconnect`, whose `retry_delay_after_failed_open_test.go` reads the Error message this row sends. |
+| `refused_open_secure_channel_is_answered_test.go` | no constant; landed with the fix that answers a refused OPN - a malformed one, missing the sender certificate its security policy requires - with the UACP Error message and the connection's close (uasc/secure_channel.go). Measured before the fix: the same silence, 3 of 3 runs. The row pins the fix's choice of the transport's Error message over a ServiceFault. No row anywhere scores the client half of the exchange yet - how a gopcua client handles the Error message this row's server sends; `../reconnect`'s `retry_delay_after_failed_open_test.go` does not hold it, because its scripted server closes the refused connection bare, without an Error message, and that row measures only the delay between the client's retries. |
 
 The constant in `read_while_writing_is_race_free_test.go` is expected to
 be closed by a change to `Attribute`'s locking. The two write-half rows

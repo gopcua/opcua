@@ -219,13 +219,15 @@ func (h *harness) expectNotification(want int32) string {
 // dialOPNPeer dials the fixture server's endpoint and completes the UACP
 // HEL/ACK exchange, which is as far as any client gets before it opens a
 // secure channel. It exists for the rows whose OpenSecureChannel stimulus
-// no in-tree client can produce: gopcua's own client puts a null
-// AuthenticationToken in its OPN (uasc/secure_channel.go:905) and offers a
-// policy the endpoint it chose advertises, where a client that reconnects
-// with a live session may carry the session's token instead, and a client
-// may offer a policy the server has not enabled. It returns the
-// connection, a teardown for it, and "" - or, when a stage failed, the
-// reason the run never reached the point the row is about.
+// no in-tree client can produce: gopcua's own client sends a well-formed
+// OPN - a null AuthenticationToken, minted by newRequestMessage in
+// uasc/secure_channel_instance.go, under a policy an endpoint it chose
+// advertises and with the certificate that policy's header requires -
+// where a client that reconnects with a live session may carry the
+// session's token instead, and a row may need a malformed OPN, one
+// missing the sender certificate its security policy requires. It
+// returns the connection, a teardown for it, and "" - or, when a stage
+// failed, the reason the run never reached the point the row is about.
 func dialOPNPeer(endpoint string) (*uacp.Conn, func(), string) {
 	ctx, cancel := context.WithTimeout(context.Background(), respond)
 	defer cancel()
@@ -259,11 +261,14 @@ func openSecureChannelRequest(token *ua.NodeID) *ua.OpenSecureChannelRequest {
 }
 
 // sendOPN encodes req as one final OPN chunk under policyURI and writes
-// it to c. The policy the server reads the offer from is the chunk's own
-// asymmetric security header, so that is where policyURI goes; the
-// SecurityMode inside the request body is part of the service request. It
-// returns "" or the reason the request never left.
-func sendOPN(c *uacp.Conn, policyURI string, req *ua.OpenSecureChannelRequest) string {
+// it to c. The security policy travels in the chunk's own asymmetric
+// security header, so that is where policyURI goes; the SecurityMode
+// inside the request body is part of the service request. It returns ""
+// or the reason the request never left, and which side the reason came
+// from: an encode failure is gopcua's own codec and stays gopcua's,
+// while a write failure can come from either side of the wire and is a
+// decline, per ../README.md.
+func sendOPN(c *uacp.Conn, policyURI string, req *ua.OpenSecureChannelRequest) (string, bool) {
 	m := &uasc.Message{
 		MessageHeader: &uasc.MessageHeader{
 			Header:                   uasc.NewHeader(uasc.MessageTypeOpenSecureChannel, uasc.ChunkTypeFinal, 0),
@@ -275,12 +280,12 @@ func sendOPN(c *uacp.Conn, policyURI string, req *ua.OpenSecureChannelRequest) s
 	}
 	b, err := m.Encode()
 	if err != nil {
-		return fmt.Sprintf("encode the OPN chunk: %v", err)
+		return fmt.Sprintf("encode the OPN chunk: %v", err), true
 	}
 	if _, err := c.Write(b); err != nil {
-		return fmt.Sprintf("send the OPN chunk: %v", err)
+		return fmt.Sprintf("send the OPN chunk: %v", err), false
 	}
-	return ""
+	return "", false
 }
 
 // awaitOPNAnswer reads the fixture server's answer to an OPN within

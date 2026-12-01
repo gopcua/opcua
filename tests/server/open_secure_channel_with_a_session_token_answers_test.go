@@ -37,7 +37,8 @@
 // in harness.go, over the row's own raw UACP connection brought up by
 // dialOPNPeer - because no in-tree client can send what this row
 // scores: gopcua's own client puts a null AuthenticationToken in every
-// OPN it sends (uasc/secure_channel.go:905). The fixture's own client
+// OPN it sends (newRequestMessage in uasc/secure_channel_instance.go
+// mints it). The fixture's own client
 // is connected on its own connection and is not the peer for this row.
 // See harness.go.
 //
@@ -84,12 +85,14 @@ func TestOpenSecureChannelWithASessionTokenAnswers(t *testing.T) {
 	c, cTeardown, why := dialOPNPeer(h.endpoint)
 	defer cTeardown()
 	if why != "" {
-		t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
-		return
+		t.Fatalf("could not set the test up: %s", why)
 	}
-	if why := sendOPN(c, ua.SecurityPolicyURINone, req); why != "" {
-		t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
-		return
+	if why, fromGopcua := sendOPN(c, ua.SecurityPolicyURINone, req); why != "" {
+		if fromGopcua {
+			t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
+			return
+		}
+		t.Fatalf("could not set the test up: %s", why)
 	}
 
 	frame, _, err := awaitOPNAnswer(c)

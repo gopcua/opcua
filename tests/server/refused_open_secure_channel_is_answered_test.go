@@ -26,19 +26,25 @@
 // reason to refuse is answered, where this row scores one it must
 // refuse; client_keeps_working_across_token_renewals_test.go scores the
 // pair once the channel is open, where this row scores the channel
-// that never opens; the client-side obligations of the Error message
-// this row sends are held in ../reconnect, whose scripted server plays
-// a refused OPN back to the client - retry_delay_after_failed_open_test.go
-// - so this row and that one pin the two halves of the same exchange.
+// that never opens. No row anywhere scores the client half of this
+// exchange yet - how a gopcua client handles the Error message this
+// row's server sends - and that is a gap, not a coverage:
+// ../reconnect's retry_delay_after_failed_open_test.go plays a failed
+// open back to the client too, but its scripted server closes the
+// connection bare, without an Error message, and that row measures
+// only the delay between the client's retries.
 //
 // The row runs against the in-tree gopcua server of the shared fixture
 // in harness.go, over the row's own raw UACP connection brought up by
-// dialOPNPeer - because no in-tree client can offer what this row
-// scores: gopcua's own client offers a policy the endpoint it chose
-// advertises, where this row offers Basic256Sha256 to a server that has
-// enabled only SecurityPolicy None and presents no certificate, so the
-// server must refuse the channel. The fixture's own client is connected
-// on its own connection and is not the peer for this row. See harness.go.
+// dialOPNPeer - because no in-tree client can send what this row
+// scores: gopcua's own client sends a well-formed OpenSecureChannel,
+// where this row's is malformed, missing the sender certificate its
+// security policy requires. The chunk's asymmetric security header
+// names Basic256Sha256 but carries no sender certificate, and the
+// server refuses the request because the certificate the header
+// requires is missing - it fails parsing the empty certificate. The
+// fixture's own client is connected on its own connection and is not
+// the peer for this row. See harness.go.
 //
 // The row asserts that within respond the server answers with the
 // transport's Error message carrying a Bad status, and that the
@@ -74,20 +80,25 @@ func TestRefusedOpenSecureChannelIsAnswered(t *testing.T) {
 		t.Fatalf("could not set the test up: %s", why)
 	}
 
-	// The offer names Basic256Sha256, a policy the fixture server has
-	// not enabled, and presents no certificate: the server must refuse
-	// the channel this OPN asks for.
+	// The OPN is malformed: its asymmetric security header names
+	// Basic256Sha256 but carries no sender certificate, the very
+	// certificate that header requires, and the server refuses the
+	// request because that certificate is missing - it fails parsing
+	// the empty certificate. The row asserts nothing about which Bad
+	// status the answer carries.
 	req := openSecureChannelRequest(nil)
 
 	c, cTeardown, why := dialOPNPeer(h.endpoint)
 	defer cTeardown()
 	if why != "" {
-		t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
-		return
+		t.Fatalf("could not set the test up: %s", why)
 	}
-	if why := sendOPN(c, ua.SecurityPolicyURIBasic256Sha256, req); why != "" {
-		t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
-		return
+	if why, fromGopcua := sendOPN(c, ua.SecurityPolicyURIBasic256Sha256, req); why != "" {
+		if fromGopcua {
+			t.Errorf("gopcua's own behaviour made this run unscoreable: %s", why)
+			return
+		}
+		t.Fatalf("could not set the test up: %s", why)
 	}
 
 	frame, errf, err := awaitOPNAnswer(c)
@@ -97,23 +108,23 @@ func TestRefusedOpenSecureChannelIsAnswered(t *testing.T) {
 			t.Errorf("the server's Error message carried Good, not a Bad status: %s", errf)
 			return
 		}
-		t.Logf("the refused OpenSecureChannel was answered with the transport's Error message: %s", errf)
+		t.Logf("the malformed OpenSecureChannel request was answered with the transport's Error message: %s", errf)
 
 	case frame != nil:
 		// A frame the transport had no reason to send on a channel that
 		// never opened can only be the server's answer to the refused
 		// OPN. Whatever service body it carries, a refusal is Bad.
 		if reason := carriesABadStatus(frame); reason != "" {
-			t.Errorf("the refused OpenSecureChannel was answered with a frame that is not a refusal: %s", reason)
+			t.Errorf("the malformed OpenSecureChannel request was answered with a frame that is not a refusal: %s", reason)
 			return
 		}
-		t.Logf("the refused OpenSecureChannel was answered with an %q chunk", string(frame[:3]))
+		t.Logf("the malformed OpenSecureChannel request was answered with an %q chunk", string(frame[:3]))
 
 	case errors.Is(err, io.EOF):
-		t.Logf("the refused OpenSecureChannel was answered with the connection's close")
+		t.Logf("the malformed OpenSecureChannel request was answered with the connection's close")
 
 	default:
-		t.Errorf("the refused OpenSecureChannel got no answer the client could see: %v", err)
+		t.Errorf("the malformed OpenSecureChannel request got no answer the client could see: %v", err)
 		return
 	}
 
@@ -130,9 +141,9 @@ func TestRefusedOpenSecureChannelIsAnswered(t *testing.T) {
 }
 
 // carriesABadStatus decodes one frame the server sent as its answer to
-// a refused OpenSecureChannel and returns "" when the service body it
-// carries reports a Bad status - a refusal, whatever costume it arrived
-// in - or the reason it does not.
+// the malformed OpenSecureChannel request and returns "" when the
+// service body it carries reports a Bad status - a refusal, whatever
+// costume it arrived in - or the reason it does not.
 func carriesABadStatus(frame []byte) string {
 	m := new(uasc.Message)
 	if _, err := m.Decode(frame); err != nil {
