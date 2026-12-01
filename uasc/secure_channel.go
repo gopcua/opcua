@@ -1072,7 +1072,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	}
 
 	// The token gets its own instance: s.openingInstance is only the OPN
-	// vehicle, whose algo readChunk re-derives on every OPN, so a token's
+	// vehicle, whose algo readChunk re-derives on every secure OPN, so a token's
 	// keys must not live in it. A RENEW issues a new SecurityToken
 	// (OPC 10000-4 §5.6.2.2) whose TokenId no other token of the channel
 	// carries (OPC 10000-6 §6.7.2.3), while the previous instance stays
@@ -1147,7 +1147,7 @@ func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
 	// Clients should request a new SecurityToken after 75 % of its lifetime has elapsed. This should ensure that
 	// clients will receive the new SecurityToken before the old one actually expire
 	const renewAfter = 0.75
-	when := time.Second * time.Duration(instance.revisedLifetime.Seconds()*renewAfter)
+	when := time.Duration(float64(instance.revisedLifetime) * renewAfter)
 
 	debug.Printf("uasc %d: security token is refreshed at %s (%s). channelID=%d tokenID=%d", s.c.ID(), time.Now().UTC().Add(when).Format(time.RFC3339), when, instance.secureChannelID, instance.securityTokenID)
 
@@ -1179,7 +1179,7 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	// https://reference.opcfoundation.org/v104/Core/docs/Part4/5.5.2/#5.5.2.1
 	// Clients should accept Messages secured by an expired SecurityToken for up to 25 % of the token lifetime.
 	const expireAfter = 1.25
-	when := time.Second * time.Duration(instance.revisedLifetime.Seconds()*expireAfter)
+	when := time.Duration(float64(instance.revisedLifetime) * expireAfter)
 
 	debug.Printf("uasc %d: security token expires at %s (%s). channelID=%d tokenID=%d", s.c.ID(), time.Now().UTC().Add(when).Format(time.RFC3339), when, instance.secureChannelID, instance.securityTokenID)
 

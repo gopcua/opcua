@@ -31,15 +31,16 @@ const (
 	renewTestTokenID   = uint32(2000)
 
 	// renewTestLongLifetime is a token lifetime long enough that no
-	// expiration timer the handler schedules fires during a test:
-	// 1.25 x 3600s truncates to 4500s.
+	// expiration timer the handler schedules fires during a test.
 	renewTestLongLifetime = uint32(time.Hour / time.Millisecond)
 
-	// renewTestShortLifetime is long enough that a token issued with it
-	// outlives the assertions made inside its grace window, and short
-	// enough that the expiration timer it schedules - 1.25 x 1s
-	// truncates to 1s - fires within the test's bound.
-	renewTestShortLifetime = uint32(1000)
+	// renewTestShortLifetime is the lifetime the grace-window test
+	// issues its first token with: the grace window that lifetime buys
+	// - 25 % on top of it, 500 ms here (OPC 10000-4 §5.5.2.1) - is wide
+	// enough to assert a message under the expired token inside it,
+	// while the token's instance is still dropped within the test's
+	// bound once the window closes.
+	renewTestShortLifetime = uint32(2000)
 )
 
 // newServerRenewTestChannel builds a server-kind SecureChannel over a real
@@ -278,6 +279,13 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 		return err == nil
 	}
 
+	// The first token is issued with a lifetime whose grace window -
+	// the 25 % of the token lifetime an expired token is granted on
+	// top (OPC 10000-4 §5.5.2.1) - closes within the test's bound.
+	lifetime := time.Duration(renewTestShortLifetime) * time.Millisecond
+	grace := lifetime / 4
+
+	issuedAt := time.Now()
 	nonce0 := newNonce()
 	resp0, err := openSecureChannel(t, s, clientTCP, clientVerify, ua.SecurityTokenRequestTypeIssue, nonce0, renewTestShortLifetime)
 	require.NoError(t, err, "the ISSUE exchange failed")
@@ -292,14 +300,22 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 	msg0 := tokenMessage(resp0.SecurityToken.TokenID, token0)
 	msg1 := tokenMessage(resp1.SecurityToken.TokenID, token1)
 
-	// Inside the old token's grace window a message under it still
-	// verifies, and so does one under the renewed token.
+	// While both tokens are live, a message under either verifies.
+	require.True(t, verifies(msg0), "a message secured with the previous token was rejected while it was live")
+	require.True(t, verifies(msg1), "a message secured with the renewed token was rejected")
+
+	// Inside the old token's grace window - after its lifetime has
+	// passed but within the 25 % granted on top - a message under it
+	// still verifies, and so does one under the renewed token. The
+	// check sits in the middle of the window: past the token's
+	// lifetime, clear of the window's end.
+	time.Sleep(time.Until(issuedAt.Add(lifetime + grace/2)))
 	require.True(t, verifies(msg0), "a message secured with the previous token was rejected inside its grace window (OPC 10000-6 §6.7.4)")
 	require.True(t, verifies(msg1), "a message secured with the renewed token was rejected")
 
-	// Once the old token's lifetime and grace window are over, its
-	// instance is dropped: the bucket holds the renewed token only, and
-	// a message under the old token no longer verifies.
+	// Once the old token's grace window is over, its instance is
+	// dropped: the bucket holds the renewed token only, and a message
+	// under the old token no longer verifies.
 	require.Eventually(t, func() bool {
 		return len(s.getInstancesBySecureChannelID(renewTestChannelID)) == 1
 	}, 5*time.Second, 20*time.Millisecond, "the previous token's instance was not dropped after its grace window, so the bucket grows without bound")
