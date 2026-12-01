@@ -6,20 +6,17 @@
 // and, when the address space left its DisplayName unset, a null
 // LocalizedText, and the client sees the reference either way.
 //
-// The clauses: OPC 10000-4 §5.8.2 (Browse) - the server answers a Browse
+// The clauses: OPC 10000-4 §5.9.2 (Browse) - the server answers a Browse
 // with the references that match the BrowseDescription, so a matching
-// reference is returned, not dropped; and the ReferenceDescription's
-// TypeDefinition is the type definition of the target when the target is
-// an Object or a Variable and is null for every other node class, so a
-// reference to a Method target carries a null TypeDefinition and is
-// still returned. The first clause's number is the one server/
-// view_service.go cites; the second is a reading of the Part 4 tables
-// that is not checkable in this tree, and the first author with the text
-// in front of them should confirm or correct it, the way README.md asks
-// for its OPC 10000-3 §5.6.2 8.58 citation. The null values themselves
-// are the encoding row's clause, OPC 10000-6 §5.1.2 Table 1: every
-// built-in type has one, and a null field is encoded as that value, not
-// skipped. gopcua does not have the behaviour yet: measured 2026-12-01
+// reference is returned, not dropped; and OPC 10000-4 §7.29
+// (ReferenceDescription), parameter typeDefinition: "Type definition
+// NodeId of the TargetNode. Type definitions are only available for the
+// NodeClasses Object and Variable. For all other NodeClasses a null
+// NodeId shall be returned." A reference to a Method target therefore
+// carries a null TypeDefinition and is still returned. The null values
+// themselves are the encoding row's clause, OPC 10000-6 §5.1.2 Table 1:
+// every built-in type has one, and a null field is encoded as that
+// value, not skipped. gopcua does not have the behaviour yet: measured 2026-12-01
 // with go test -count=3 -tags=conformance -run
 // TestBrowseReturnsReferencesWithNullFields ./tests/server/, which
 // logged the known bug three times over - the Browse of server/
@@ -121,8 +118,10 @@ func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
 
 	var companion, method *ua.ReferenceDescription
 	for _, r := range refs {
+		if r.BrowseName == nil {
+			continue
+		}
 		switch {
-		case r.BrowseName == nil:
 		case r.BrowseName.Name == companionName:
 			companion = r
 		case r.BrowseName.Name == methodName:
@@ -142,13 +141,7 @@ func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
 	}
 }
 
-// addBrowseNamespace creates a node namespace on srv holding the two
-// targets and the container node that references them, built the way an
-// application builds them: the method reference is hand-built with a nil
-// TypeDefinition and a nil DisplayName, the null values the
-// specification leaves them for a target that is not an Object or a
-// Variable, and the companion reference carries every field. It returns
-// the namespace.
+// addBrowseNamespace creates the row's node namespace on srv and returns it.
 func addBrowseNamespace(srv *server.Server) *server.NodeNameSpace {
 	ns := server.NewNodeNameSpace(srv, browseNSName)
 
@@ -198,11 +191,7 @@ func addBrowseNamespace(srv *server.Server) *server.NodeNameSpace {
 	return ns
 }
 
-// browseContainer sends one Browse request for the container node over
-// the client's session - forward HasComponent references, no node class
-// filter - and returns the references the server returned and "" - or
-// nil and the reason no scoreable answer arrived: a transport error, or
-// an answer that is not one Good BrowseResult.
+// browseContainer sends the container node's Browse request and returns its references, or the reason none arrived.
 func browseContainer(ctx context.Context, c *opcua.Client, ns uint16) ([]*ua.ReferenceDescription, string) {
 	res, err := c.Browse(ctx, &ua.BrowseRequest{
 		View: &ua.ViewDescription{ViewID: ua.NewTwoByteNodeID(0)},
@@ -229,11 +218,7 @@ func browseContainer(ctx context.Context, c *opcua.Client, ns uint16) ([]*ua.Ref
 	return res.Results[0].References, ""
 }
 
-// methodRefWellFormed checks the method reference against what the
-// Browse must return for a target with no type definition: the method
-// node it names, NodeClass Method, a null TypeDefinition and a null
-// DisplayName. It returns "" or the reason the reference does not, with
-// "the method reference did not come back at all" for a nil one.
+// methodRefWellFormed returns "" if r is the method reference the row scores, or the reason it is not.
 func methodRefWellFormed(r *ua.ReferenceDescription, ns uint16) string {
 	if r == nil {
 		return "the method reference did not come back at all"
