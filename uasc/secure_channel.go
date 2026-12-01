@@ -430,9 +430,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			}
 
 			if err != nil {
-				// A read error precedes any handling of a request, so no
-				// Good OpenSecureChannelResponse has gone out yet.
-				s.answerFailedOpen(err, false)
+				s.answerFailedOpen(err)
 				return &MessageBody{Err: err}
 			}
 
@@ -559,10 +557,9 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			// todo(fs): not sure this is correct
 			if req, ok := msg.Request().(*ua.OpenSecureChannelRequest); ok {
-				respondedGood, err := s.handleOpenSecureChannelRequest(reqID, req)
-				if err != nil {
+				if err := s.handleOpenSecureChannelRequest(reqID, req); err != nil {
 					debug.Printf("uasc %d/%d: handling %T failed: %v", s.c.ID(), reqID, req, err)
-					s.answerFailedOpen(err, respondedGood)
+					s.answerFailedOpen(err)
 					return &MessageBody{Err: err}
 				}
 				return &MessageBody{}
@@ -1010,18 +1007,15 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 // connection the server has abandoned. It does nothing for a client
 // channel, and for a server channel that already holds an active
 // instance - a failed renewal OPN keeps the behaviour it always had.
-// Two failures carry no answer of the server's own, so they close
-// without an Error message: a peer's Error message, which readChunk
-// passes through and which must not be answered with a second Error,
-// and a failure after a Good OpenSecureChannelResponse already went
-// out (respondedGood), which has no unanswered request left to report.
-// err keeps flowing to the caller either way.
-func (s *SecureChannel) answerFailedOpen(err error, respondedGood bool) {
+// A peer's own Error message, which readChunk passes through, is not
+// answered with a second Error message (§7.1.2.5); the connection
+// closes alone. err keeps flowing to the caller either way.
+func (s *SecureChannel) answerFailedOpen(err error) {
 	if s.kind != server || s.hasActiveInstance() {
 		return
 	}
 	var peerErr *uacp.Error
-	if respondedGood || errors.As(err, &peerErr) {
+	if errors.As(err, &peerErr) {
 		s.c.Close()
 		return
 	}
@@ -1043,10 +1037,7 @@ func (s *SecureChannel) hasActiveInstance() bool {
 }
 
 // handleOpenSecureChannelRequest answers an OpenSecureChannel request.
-// It reports whether it already sent a Good OpenSecureChannelResponse -
-// a later failure of its own has then arrived too late to be answered
-// with the transport's Error message, and answerFailedOpen skips it.
-func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Request) (respondedGood bool, err error) {
+func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Request) error {
 	debug.Printf("handleOpenSecureChannelRequest: Got OPN Request\n")
 
 	req, ok := svc.(*ua.OpenSecureChannelRequest)
@@ -1063,7 +1054,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	// todo(fs): how do we get the HELLO.Version here?
 	// if hello.Version != req.ClientProtocolVersion || req.ClientProtocolVersion != 0 {
 	if req.ClientProtocolVersion != 0 {
-		return false, ua.StatusBadProtocolVersionUnsupported
+		return ua.StatusBadProtocolVersionUnsupported
 	}
 
 	// The AuthenticationToken of an OpenSecureChannel request should
@@ -1094,17 +1085,17 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		// adjust the Asymmetric method to receive a certificate instead
 		remoteCert, err := uapolicy.ParseCertificate(s.cfg.RemoteCertificate)
 		if err != nil {
-			return false, err
+			return err
 		}
 		var cok bool
 		if remoteKey, cok = remoteCert.PublicKey.(*rsa.PublicKey); !cok {
-			return false, ua.StatusBadCertificateInvalid
+			return ua.StatusBadCertificateInvalid
 		}
 	}
 
 	algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, localKey, remoteKey)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	instance := s.openingInstance
@@ -1113,7 +1104,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 
 	nonce := make([]byte, instance.algo.NonceLength())
 	if _, err := rand.Read(nonce); err != nil {
-		return false, err
+		return err
 	}
 	resp := &ua.OpenSecureChannelResponse{
 		ResponseHeader: &ua.ResponseHeader{
@@ -1135,15 +1126,12 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 
 	ctx := context.Background() // todo(fs): fixme
 	if err := s.sendResponseWithContext(ctx, instance, reqID, resp); err != nil {
-		return false, err
+		return err
 	}
-	// The Good answer is out, so a failure from here on is no longer
-	// an unanswered refusal.
-	respondedGood = true
 
 	instance.algo, err = uapolicy.Symmetric(s.cfg.SecurityPolicyURI, nonce, req.ClientNonce)
 	if err != nil {
-		return respondedGood, err
+		return err
 	}
 	instance.SetMaximumBodySize(int(s.c.SendBufSize()))
 
@@ -1158,7 +1146,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	s.activeInstance = instance
 	s.instancesMu.Unlock()
 
-	return respondedGood, nil
+	return nil
 }
 
 func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
