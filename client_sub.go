@@ -690,8 +690,12 @@ func (c *Client) publish(ctx context.Context) error {
 		c.publishSawData = len(res.NotificationMessage.NotificationData) > 0
 
 		// handle the publish response for a specific subscription
-		c.handleNotification_NeedsSubMuxLock(sub, res)
+		dup := c.handleNotification_NeedsSubMuxLock(sub, res)
 		c.subMux.Unlock()
+
+		if dup {
+			return nil
+		}
 
 		c.notifySubscription(ctx, sub, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
@@ -733,14 +737,28 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 	dlog.Printf("notAcked=%v", notAcked)
 }
 
-func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) {
+func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) (alreadyDelivered bool) {
 	dlog := debug.NewPrefixLogger("publish: sub %d: ", res.SubscriptionID)
 
 	// keep-alive message
 	if len(res.NotificationMessage.NotificationData) == 0 {
 		// todo(fs): do we care about the next sequence number?
 		sub.nextSeq = res.NotificationMessage.SequenceNumber
-		return
+		return false
+	}
+
+	// The server re-sends a notification whose acknowledgement never took
+	// effect, e.g. because the connection dropped while it was in flight
+	// (Part 4, 5.14.1.1). Acknowledge the repeat, so the server can drop it
+	// from its retransmission queue, but do not deliver it twice.
+	if seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber) {
+		dlog.Printf("error: notif %d was already delivered, last notif was %d. Acknowledging and discarding it",
+			res.NotificationMessage.SequenceNumber, sub.lastSeq)
+		c.pendingAcks = append(c.pendingAcks, &ua.SubscriptionAcknowledgement{
+			SubscriptionID: res.SubscriptionID,
+			SequenceNumber: res.NotificationMessage.SequenceNumber,
+		})
+		return true
 	}
 
 	if res.NotificationMessage.SequenceNumber != sub.nextSeq {
@@ -753,6 +771,16 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 		SubscriptionID: res.SubscriptionID,
 		SequenceNumber: res.NotificationMessage.SequenceNumber,
 	})
+	return false
+}
+
+// seqAlreadyDelivered reports whether seq names a notification the client
+// has already delivered, given lastSeq, the highest sequence number it has
+// delivered for the subscription. A server assigns the numbers in order and
+// they wrap from 2^32-1 back to 1 (Part 4, 7.38), so compare them on that
+// ring: a number at or behind lastSeq was delivered before.
+func seqAlreadyDelivered(lastSeq, seq uint32) bool {
+	return seq == lastSeq || seq-lastSeq > 0x80000000
 }
 
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {

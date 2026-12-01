@@ -398,3 +398,34 @@ func TestMonitorSubscriptionsSnapshotsStateBeforePublish(t *testing.T) {
 	require.False(t, c.publishPaused.Load(),
 		"self-pause overwrote a resume that landed during the publish")
 }
+
+// TestSeqAlreadyDelivered checks the sequence number comparison behind the
+// duplicate suppression in handleNotification_NeedsSubMuxLock. A notification
+// at or behind the highest number the client has delivered is a repeat, and
+// the numbers wrap from 2^32-1 back to 1 (Part 4, 7.38), so a comparison on
+// the plain integers would call the first notification after the wrap a
+// repeat and drop it.
+func TestSeqAlreadyDelivered(t *testing.T) {
+	tests := []struct {
+		name    string
+		lastSeq uint32
+		seq     uint32
+		want    bool
+	}{
+		{"nothing delivered yet", 0, 1, false},
+		{"next number", 5, 6, false},
+		{"repeat of the last number", 5, 5, true},
+		{"repeat of an older number", 5, 3, true},
+		{"gap ahead", 5, 9, false},
+		{"first number after the wrap", 0xffffffff, 1, false},
+		{"number after the wrap, several ahead", 0xffffffff, 4, false},
+		{"repeat of the last number at the wrap", 0xffffffff, 0xffffffff, true},
+		{"repeat of an older number at the wrap", 0xfffffffe, 0xfffffffc, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, seqAlreadyDelivered(tt.lastSeq, tt.seq))
+		})
+	}
+}

@@ -137,6 +137,15 @@ type recorder struct {
 	// the server was holding, so publishStep hands fresh data out again:
 	// the stream the HeldPublishOnCommand run stops is the one it restarts.
 	heldAnswered bool
+	// resendOnDrop is a copy of runOptions.ResendsUnackedSeq; see that
+	// field. The re-send publishStep issues reads it, and nothing else: a
+	// run without the option never reaches that arm.
+	resendOnDrop bool
+	// resendDone is set once the re-send publishStep has issued has gone
+	// out, so it happens once per run, and resentSeq is the sequence number
+	// it re-sent, and zero while it has not.
+	resendDone bool
+	resentSeq  uint32
 	// dropStarted is set just before the connection is closed, so a client
 	// that redials the instant it sees the reset is already refused.
 	dropStarted bool
@@ -659,6 +668,20 @@ func (o *recorder) publishStep(connID int) (seq uint32, hold bool) {
 	// two flags are read only under heldOnCommand, so a run without the
 	// option sees the answer publishStep has always given.
 	if o.dropApplied || o.heldOnCommand && (o.heldAnswered || o.subsRecreated) {
+		// The re-send is the ResendsUnackedSeq run's one backward step: the
+		// number it hands back is the last one the client received before
+		// the drop, whose acknowledgement went over the wire inside the
+		// Publish this server is holding the answer to, so the drop took
+		// the acknowledgement with it and the notification is still in the
+		// retransmission queue; see that option. It creates nothing, so
+		// lastSeq does not move, it answers the first Publish the server
+		// answers after the drop, and it happens once: every later Publish
+		// is answered with fresh data again.
+		if o.dropApplied && o.resendOnDrop && !o.resendDone && o.heldSeq > 1 {
+			o.resendDone = true
+			o.resentSeq = o.heldSeq - 1
+			return o.resentSeq, false
+		}
 		o.lastSeq++
 		return o.lastSeq, false
 	}
@@ -699,6 +722,7 @@ func (s *server) snapshot(out *runRecord) {
 	out.AcceptedAt = append([]time.Time(nil), o.accepts...)
 	out.HeldSeq = o.heldSeq
 	out.LastSeq = o.lastSeq
+	out.ResentSeq = o.resentSeq
 	out.SeqAtRecreate = o.seqAtRecreate
 	out.RecreateAfter = o.recreateAfter
 	out.ActivationFaulted = o.activationFaulted
@@ -755,6 +779,13 @@ type runRecord struct {
 	// and on the default server the two disagree on purpose; see
 	// answerableSeqs.
 	Offered []uint32
+	// ResentSeq is the sequence number the server re-sent after the drop
+	// under ResendsUnackedSeq -- the last one the client received before
+	// it, whose acknowledgement went over the wire inside the Publish the
+	// server was holding -- and zero on every other run, and on that one
+	// too whenever no Publish arrived after the drop for the server to
+	// answer.
+	ResentSeq uint32
 	// SeqAtRecreate is the highest sequence number the server had created when
 	// the client's first CreateSubscription after the drop arrived, and zero
 	// when no such request arrived. A notification above it was created for
@@ -993,7 +1024,7 @@ func newServer(ctx context.Context, opts runOptions) (*server, error) {
 		return nil, err
 	}
 	s := &server{
-		rec:      &recorder{heldOnCommand: opts.HeldPublishOnCommand},
+		rec:      &recorder{heldOnCommand: opts.HeldPublishOnCommand, resendOnDrop: opts.ResendsUnackedSeq},
 		ln:       ln,
 		endpoint: "opc.tcp://" + ln.Addr().String(),
 		dropCh:   make(chan struct{}, 1),
@@ -1652,6 +1683,20 @@ type runOptions struct {
 	// Settle is how long to wait after the drop before snapshotting; zero means
 	// settleDefault.
 	Settle time.Duration
+	// ResendsUnackedSeq has the server answer the first Publish it answers
+	// after the drop with the last notification the client received before
+	// it, instead of a fresh one. That notification's acknowledgement went
+	// over the wire inside the Publish the server is holding the answer to,
+	// and the drop took the connection before that Publish was answered, so
+	// the acknowledgement never took effect and the notification is still
+	// in the server's retransmission queue: OPC 10000-4 §5.14.1.1 has the
+	// server keep an unacknowledged notification available for
+	// retransmission, and §5.14.1.4 identifies a notification by its
+	// sequence number, so what the client receives is a repeat of one it
+	// already delivered and not a new notification. The stream goes on with
+	// fresh numbers after it. It cannot be combined with NoRetransmissionQueue,
+	// whose server keeps no retransmission queue to re-send out of.
+	ResendsUnackedSeq bool
 }
 
 // runScenario drives one reconnect scenario against the scripted server and
@@ -1681,6 +1726,12 @@ func runScenario(opts runOptions) runRecord {
 			"acknowledge nothing, and RejectsFirstAck answers the acknowledgements after the first " +
 			"with Good, which tells it the opposite, so the server would have been telling the " +
 			"client two different things"
+		return out
+	}
+	if opts.ResendsUnackedSeq && opts.NoRetransmissionQueue {
+		out.HarnessErr = "ResendsUnackedSeq re-sends out of a retransmission queue and " +
+			"NoRetransmissionQueue is the server that keeps none, so the server would " +
+			"have been telling the client two different things"
 		return out
 	}
 	if opts.Settle == 0 {
