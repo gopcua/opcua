@@ -13,15 +13,19 @@
 // with ActivateSession, and "The ActivateSession assigns the new
 // SecureChannel to the existing Session" (checked 2026-11-27 against
 // https://reference.opcfoundation.org/specs/OPC-10000-4/6.7), which makes
-// the session, not the channel, what the subscription hangs from; and
-// OPC 10000-4 §5.14.5.1 - "Since Publish requests are not directed to a
+// the session, not the channel, what the subscription hangs from; OPC
+// 10000-4 §5.14.5.1 - "Since Publish requests are not directed to a
 // specific Subscription, they may be used by any Subscription" (same
 // date, .../5.14.5.1), so the request that arrived on the new channel is
-// the one the surviving subscription answers. A subscription that dies
-// because a response could not be sent deletes data the lifetime counter
-// alone is given to expire. No conformance unit is named; the
-// client-side half of this behaviour is scored in tests/reconnect,
-// whose rows name the units they hold.
+// the one the surviving subscription answers; and OPC 10000-4 §5.14.1.2's
+// state table - a subscription with nothing to report owes a queued
+// Publish no answer until its keep-alive counter expires (transitions
+// 13/15/16), so the row writes the tag after the re-activation to queue
+// the notification that makes the answer owed at the next publishing
+// interval. A subscription that dies because a response could not be
+// sent deletes data the lifetime counter alone is given to expire. No
+// conformance unit is named; the client-side half of this behaviour is
+// scored in tests/reconnect, whose rows name the units they hold.
 //
 // Neighbouring rows: client_keeps_working_across_token_renewals_test.go
 // scores the pair's survival of a secure-channel change the server
@@ -45,9 +49,28 @@
 // is read from the response handler having run, not from Send's error,
 // which also carries any ServiceResult that is not Good. It does not ask
 // which channel the server held a reference to, only where the answer
-// lands. subscribeTo's initial notification is the stimulus, not the
-// outcome; whether the
-// notification carries fresh or queued data is not this row's to score.
+// lands. The stimulus is a value written to the tag after the
+// re-activation, not subscribeTo's initial notification: that one was
+// consumed on the old channel before the loss, and without a queued
+// notification the subscription sits in the keep-alive state, where the
+// state table owes a queued Publish no answer until the keep-alive
+// counter expires - the client's default MaxKeepAliveCount is 3000
+// (subscription.go:21), about 300 s at the harness's 100 ms interval,
+// sixty times respond - so before the write the row could not tell a
+// server that routes the answer rightly from one that merely owed no
+// answer yet, and its known-bug arm fired on an absence no server owed.
+// The write queues a data-change notification, which the same table
+// answers at the subscription's next publishing interval, so the answer
+// is owed well within respond and the arm keys on the routing, not on a
+// timer. The write goes through the namespace (SetValue), the fixture's
+// own path, not through either client, so it cannot lean on the channel
+// the row is about to score. A small MaxKeepAliveCount on the row's
+// subscription would owe an answer on the keep-alive timer as well, but
+// it would score the server's keep-alive arithmetic rather than the
+// notification this clause is about, and the subscription is
+// subscribeTo's, whose parameters every row that calls it shares; the
+// write leaves both alone. Whether the notification carries fresh or
+// queued data is not this row's to score.
 // The known-bug arm keys on an absence - no answer within respond -
 // because an answer sent to a dead socket leaves nothing on the new
 // channel to key on; the re-activation succeeding on the new channel is
@@ -145,11 +168,26 @@ func TestPublishAnsweredOnTheNewChannelAfterReactivation(t *testing.T) {
 		}
 		return nil
 	})
+
+	// The stimulus: the Publish is queued first, then the subscription is
+	// handed the notification that owes it an answer. The write goes
+	// through the namespace, the fixture's own path, not through either
+	// client, so it cannot lean on the channel the row is about to score.
+	// Without it the subscription sits in the keep-alive state and owes the
+	// queued Publish no answer until the keep-alive counter expires - the
+	// client's default MaxKeepAliveCount is 3000, about 300 s at this
+	// interval, sixty times respond (OPC 10000-4 §5.14.1.2, state table,
+	// transitions 13/15/16) - and the row would be waiting on a timer no
+	// server owes it within the bound.
+	h.ns.SetValue(tag, int32(1))
+
 	right := answered && serviceResult == ua.StatusOK && subIDAnswered == subID
 
 	switch {
 	case !answered && knownBug != "":
-		t.Logf("known bug: %s (the Publish sent on the new channel was not answered on it within %v: %v)",
+		t.Logf("known bug: %s (the write after the re-activation queued the "+
+			"notification that owed the queued Publish an answer, and none "+
+			"arrived on the new channel within %v: %v)",
 			knownBug, respond, perr)
 	case right && knownBug != "":
 		t.Errorf("this now passes (the Publish sent on the new channel was answered " +
