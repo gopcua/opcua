@@ -116,18 +116,13 @@ outer:
 		}
 	}
 
-	// The loop only ends when the channel is unusable: the peer went
-	// away, the stream failed, or the server is shutting down. A
-	// SecureChannel does not outlive its connection (OPC 10000-6 §6.7),
-	// so close the connection first - nothing further goes on the wire,
-	// not even the CloseSecureChannel that sc.Close would send - and
-	// then the channel, which stops its token timers and makes a send
-	// on it, a queued Publish response say, fail instead of vanishing
-	// into the socket. Both Close calls are once-only, so this cannot
-	// race the broker's own Close on shutdown.
-	//
-	// The channel is dropped from the map only after both are closed, so
-	// anyone who sees it gone can rely on sends failing.
+	// Close the connection before the channel: it unblocks a sender
+	// stuck in the connection write while holding the channel's send
+	// lock, which sc.Close() - whose CloseSecureChannel send needs the
+	// same lock - would otherwise wait on forever. With the stuck write
+	// failed and the lock released, the channel closes, stopping its
+	// token timers and making a later send fail instead of vanishing
+	// into the socket.
 	_ = conn.Close()
 	_ = sc.Close()
 

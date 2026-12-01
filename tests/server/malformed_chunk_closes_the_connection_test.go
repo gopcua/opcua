@@ -5,21 +5,27 @@
 // sent the chunk sees the socket reach EOF instead of waiting on a
 // connection nobody will ever answer on.
 //
-// The clauses, paraphrased - the spec text is not checkable in this
-// tree: OPC 10000-6 §6.7 binds a SecureChannel to the Connection it was
-// opened on; the channel's messages all travel on that one Connection
-// and it does not survive the Connection's end, so a server that has
-// decided a channel is over has ended the Connection's conversation
-// too. §7.1's UA TCP profile makes that Connection a TCP connection
-// either side terminates by closing. A server that instead leaves the
-// socket open after failing to decode a chunk keeps a client waiting
-// forever on a transport that will never speak again: the same
-// half-open channel the unit test server/channel_broker_test.go scores
-// from the server's side, seen here from the client's.
+// The clauses, quoted from OPC 10000-6 v1.05 on
+// reference.opcfoundation.org. §7.1.5 "Error handling": "When a
+// protocol level error occurs that cannot be recovered, the Server
+// shall send an Error Message to the Client and closes the
+// TransportConnection gracefully." §6.7.7 "Verifying Message
+// Security": "If an error occurs during Message verification the
+// receiver shall close the communication channel. If the receiver is
+// the Server, it shall also send a transport error Message before
+// closing the channel." Neither clause leaves a server free to keep
+// the connection open after an Error or a chunk it cannot decode - the
+// spec requires the close - and a server that leaves the socket open
+// anyway keeps a client waiting forever on a transport that will
+// never speak again: the same half-open channel the unit test
+// server/channel_broker_test.go scores from the server's side, seen
+// here from the client's.
 //
-// Neighbouring rows: read_while_writing_is_race_free_test.go and the
-// two write-half rows score the server's own call graph while the
-// channel is healthy; client_keeps_working_across_token_renewals_
+// Neighbouring rows: read_while_writing_is_race_free_test.go,
+// setvalue_on_a_subscribed_tag_returns_test.go and
+// setattribute_on_a_subscribed_tag_returns_test.go score the server's
+// own call graph while the channel is healthy;
+// client_keeps_working_across_token_renewals_
 // test.go scores the pair's liveness across token renewals. This row
 // scores what the server does when a client breaks the stream itself -
 // a case no gopcua client can produce, which is why the stimulus is a
@@ -44,6 +50,18 @@
 // server/channel_broker_test.go. A failure of the handshake stage - no
 // port, no ACK - never delivered the stimulus, so it is not a score:
 // the row reports it and stops.
+//
+// gopcua passes this row as it stands: measured 2026-12-01 with go
+// test -tags=conformance -count=3 -timeout 300s -run
+// TestMalformedChunkClosesTheConnection ./tests/server/ (no -race on
+// this machine; it has no C toolchain for the detector), which passed
+// all three runs in 0.45s because the broker closes the connection
+// when its receive loop ends; and measured again on the tree this
+// branch started from - the fix reverted - where the same run failed
+// 3/3, every arm ending in "the server left the connection open after
+// a chunk it could not decode: the client's read ended with read tcp
+// 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close,
+// within 5s", which is the regression this row exists to catch.
 //
 // No reference stack has been read for this behaviour; what one would
 // mean here - another server's handling of an undecodable chunk - is in
