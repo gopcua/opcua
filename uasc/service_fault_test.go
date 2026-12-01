@@ -80,7 +80,7 @@ func TestChannelLost(t *testing.T) {
 		ua.StatusBadCertificateInvalid,
 		ua.StatusBadConnectionClosed,
 	} {
-		require.True(t, channelLost(code), "%s", code)
+		require.True(t, ChannelLost(code), "%s", code)
 	}
 	for _, code := range []ua.StatusCode{
 		ua.StatusBadTooManyOperations,
@@ -90,6 +90,6 @@ func TestChannelLost(t *testing.T) {
 		ua.StatusBadTimeout,
 		ua.StatusBadInternalError,
 	} {
-		require.False(t, channelLost(code), "%s", code)
+		require.False(t, ChannelLost(code), "%s", code)
 	}
 }

@@ -73,19 +73,20 @@ type MessageBody struct {
 	// server answered on an open channel, as opposed to a transport or
 	// decoding error. Such a fault names one request; it is handed to
 	// that request's handler and is a channel error only when the status
-	// says the channel or the session is gone (see channelLost).
+	// says the channel or the session is gone (see ChannelLost).
 	serviceFault bool
 
 	body any
 }
 
-// channelLost reports whether a service result means the secure channel
+// ChannelLost reports whether a service result means the secure channel
 // or the session it carried can no longer be used, so that the client's
-// monitor has to reconnect. Every other service-level status is the
+// monitor has to reconnect and its publish loop must park rather than
+// send on the channel again. Every other service-level status is the
 // answer to the request that drew it: Bad_TooManyOperations,
 // Bad_ServiceUnsupported, Bad_UserAccessDenied and their like leave the
 // channel exactly as it was.
-func channelLost(code ua.StatusCode) bool {
+func ChannelLost(code ua.StatusCode) bool {
 	switch code {
 	case ua.StatusBadSecureChannelIDInvalid,
 		ua.StatusBadSecureChannelClosed,
@@ -120,7 +121,7 @@ func (b MessageBody) isChannelError() bool {
 		return true
 	}
 	code, ok := b.Err.(ua.StatusCode)
-	return !ok || channelLost(code)
+	return !ok || ChannelLost(code)
 }
 
 func (b MessageBody) Request() ua.Request {
