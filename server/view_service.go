@@ -158,16 +158,11 @@ func suitableRefType(srv *Server, ref1, ref2 *ua.NodeID, subtypes bool) bool {
 	if ref1.Equal(ref2) {
 		return true
 	}
-	hasRef2Fn := func(nid *ua.NodeID) bool { return nid.Equal(ref2) }
-	hasSubtypeFn := func(nid *ua.NodeID) bool { return nid.Equal(hasSubtype) }
-	oktypes := getSubRefs(srv, ref1)
 	if !subtypes {
-		// The loop this replaced never re-evaluated its index, so it deleted
-		// the same slot until the slice was too short and panicked. Drop every
-		// HasSubtype entry in one pass instead.
-		oktypes = slices.DeleteFunc(oktypes, hasSubtypeFn)
+		return false
 	}
-	return slices.ContainsFunc(oktypes, hasRef2Fn)
+	hasRef2Fn := func(nid *ua.NodeID) bool { return nid.Equal(ref2) }
+	return slices.ContainsFunc(getSubRefs(srv, ref1), hasRef2Fn)
 }
 
 func getSubRefs(srv *Server, nid *ua.NodeID) []*ua.NodeID {
