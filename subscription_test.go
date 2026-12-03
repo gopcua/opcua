@@ -220,3 +220,42 @@ func TestRecreateMonitoredItems(t *testing.T) {
 		require.Len(t, sub.items, 2)
 	})
 }
+
+// Part 4, 5.13.8.2: DeleteSubscriptions returns one result per requested
+// subscription ID. A reply that breaks this must fail Cancel, not panic, and
+// must keep the items, since the server may still hold the subscription.
+func TestCancelRejectsMalformedDeleteSubscriptionsResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		res  *ua.DeleteSubscriptionsResponse
+	}{
+		{name: "empty results", res: &ua.DeleteSubscriptionsResponse{ResponseHeader: &ua.ResponseHeader{}}},
+		{name: "too many results", res: &ua.DeleteSubscriptionsResponse{ResponseHeader: &ua.ResponseHeader{}, Results: []ua.StatusCode{ua.StatusOK, ua.StatusOK}}},
+		{name: "nil response", res: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubClient{send: func(_ ua.Request, h func(ua.Response) error) error {
+				if tc.res == nil {
+					return nil
+				}
+				return h(tc.res)
+			}}
+			sub := newSubscriptionWithItems(stub, ua.NewNumericNodeID(1, 1))
+
+			var err error
+			require.NotPanics(t, func() { err = sub.Cancel(context.Background()) })
+			require.Error(t, err)
+			require.Len(t, sub.items, 1)
+		})
+	}
+
+	t.Run("one result is still honoured", func(t *testing.T) {
+		stub := &stubClient{send: func(_ ua.Request, h func(ua.Response) error) error {
+			return h(&ua.DeleteSubscriptionsResponse{ResponseHeader: &ua.ResponseHeader{}, Results: []ua.StatusCode{ua.StatusBadSubscriptionIDInvalid}})
+		}}
+		sub := newSubscriptionWithItems(stub, ua.NewNumericNodeID(1, 1))
+
+		require.Equal(t, ua.StatusBadSubscriptionIDInvalid, sub.Cancel(context.Background()))
+	})
+}
