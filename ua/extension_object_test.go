@@ -70,7 +70,7 @@ func TestExtensionObjectUnknownType(t *testing.T) {
 			Struct: &ExtensionObject{
 				EncodingMask: ExtensionObjectBinary,
 				TypeID:       typeID,
-				body:         body,
+				body:         string(body),
 			},
 			Bytes: bytes,
 		},
@@ -86,10 +86,13 @@ func TestExtensionObjectUnknownType(t *testing.T) {
 
 		b[9] = 0xff
 		require.Equal(t, body, e.Body())
+
+		e.Body()[0] = 0xff
+		require.Equal(t, body, e.Body())
 	})
 
 	t.Run("decoded value has no body", func(t *testing.T) {
-		e := &ExtensionObject{body: body}
+		e := &ExtensionObject{body: string(body)}
 		b, err := NewExtensionObject(&AnonymousIdentityToken{PolicyID: "anonymous"}).Encode()
 		require.NoError(t, err)
 		_, err = e.Decode(b)

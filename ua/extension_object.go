@@ -5,8 +5,6 @@
 package ua
 
 import (
-	"slices"
-
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/id"
 )
@@ -40,8 +38,9 @@ type ExtensionObject struct {
 	Value        interface{}
 
 	// body is the undecoded binary body of an extension object whose type
-	// is not registered. It is nil when the body was decoded into Value.
-	body []byte
+	// is not registered. It is empty when the body was decoded into Value.
+	// It is a string so that ExtensionObject stays comparable.
+	body string
 }
 
 func NewExtensionObject(value interface{}) *ExtensionObject {
@@ -57,9 +56,13 @@ func NewExtensionObject(value interface{}) *ExtensionObject {
 // is not registered with RegisterExtensionObject, so that it can be decoded
 // by the caller. The bytes are the encoded structure without the type id,
 // encoding mask and length prefix. It returns nil for an extension object
-// that was decoded into Value, and for an empty one.
+// that was decoded into Value, and for an empty one. It returns a copy, so
+// changing it does not change what Encode writes.
 func (e *ExtensionObject) Body() []byte {
-	return e.body
+	if e.body == "" {
+		return nil
+	}
+	return []byte(e.body)
 }
 
 func (e *ExtensionObject) Decode(b []byte) (int, error) {
@@ -69,7 +72,7 @@ func (e *ExtensionObject) Decode(b []byte) (int, error) {
 // decode implements nestedDecoder.
 func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 	buf := newBuffer(b, depth)
-	e.body = nil
+	e.body = ""
 	e.TypeID = new(ExpandedNodeID)
 	buf.ReadStruct(e.TypeID)
 
@@ -100,9 +103,9 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 	e.Value = eotypes.New(typeID)
 	if e.Value == nil {
 		debug.Printf("ua: unknown extension object %s", typeID)
-		// Keep the body so the caller can decode it. The buffer aliases
-		// the input, which may be reused, so clone the bytes.
-		e.body = slices.Clone(body.Bytes())
+		// Keep the body so the caller can decode it. Converting to a string
+		// copies the bytes, so it does not alias the input.
+		e.body = string(body.Bytes())
 		return buf.Pos(), buf.Error()
 	}
 
@@ -122,9 +125,9 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 	}
 
 	body := NewBuffer(nil)
-	if e.Value == nil && e.body != nil {
+	if e.Value == nil && e.body != "" {
 		// Write the undecoded body back unchanged.
-		body.Write(e.body)
+		body.Write([]byte(e.body))
 	} else {
 		body.WriteStruct(e.Value)
 	}
