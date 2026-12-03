@@ -55,7 +55,7 @@ func unknownExtensionObjectBytes(body []byte) []byte {
 	return append(b, body...)
 }
 
-func TestExtensionObjectRawBody(t *testing.T) {
+func TestExtensionObjectBody(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body []byte
@@ -72,8 +72,8 @@ func TestExtensionObjectRawBody(t *testing.T) {
 			require.Equal(t, NewFourByteExpandedNodeID(2, 60000), e.TypeID)
 			require.Equal(t, uint8(ExtensionObjectBinary), e.EncodingMask)
 			require.Nil(t, e.Value)
-			require.NotNil(t, e.RawBody)
-			require.Equal(t, tc.body, e.RawBody)
+			require.NotNil(t, e.Body())
+			require.Equal(t, tc.body, e.Body())
 
 			e.UpdateMask()
 			require.Equal(t, uint8(ExtensionObjectBinary), e.EncodingMask)
@@ -84,32 +84,32 @@ func TestExtensionObjectRawBody(t *testing.T) {
 	}
 }
 
-func TestExtensionObjectRawBodyOwned(t *testing.T) {
+func TestExtensionObjectBodyOwned(t *testing.T) {
 	wire := unknownExtensionObjectBytes([]byte{1, 2, 3})
 	var e ExtensionObject
 	_, err := e.Decode(wire)
 	require.NoError(t, err)
 	wire[9] = 0xff
-	require.Equal(t, []byte{1, 2, 3}, e.RawBody)
-	e.RawBody[1] = 0xfe
+	require.Equal(t, []byte{1, 2, 3}, e.Body())
+	(*e.body)[1] = 0xfe
 	require.Equal(t, byte(2), wire[10])
 
 	encoded, err := e.Encode()
 	require.NoError(t, err)
 	encoded[11] = 0xfd
-	require.Equal(t, []byte{1, 0xfe, 3}, e.RawBody)
+	require.Equal(t, []byte{1, 0xfe, 3}, e.Body())
 }
 
-func TestExtensionObjectRawBodyVariants(t *testing.T) {
+func TestExtensionObjectBodyVariants(t *testing.T) {
 	raw := &ExtensionObject{
 		TypeID:       NewFourByteExpandedNodeID(2, 60000),
 		EncodingMask: ExtensionObjectBinary,
-		RawBody:      []byte{0, 0xff, 1, 2},
+		body:         &[]byte{0, 0xff, 1, 2},
 	}
 	empty := &ExtensionObject{
 		TypeID:       NewFourByteExpandedNodeID(3, 60001),
 		EncodingMask: ExtensionObjectBinary,
-		RawBody:      []byte{},
+		body:         &[]byte{},
 	}
 	for _, tc := range []struct {
 		name  string
@@ -168,20 +168,20 @@ func TestExtensionObjectDecodeReset(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, len(tc.wire), n)
 				require.Equal(t, tc.value, e.Value)
-				require.Equal(t, tc.raw, e.RawBody)
+				require.Equal(t, tc.raw, e.Body())
 			}
 		})
 	}
 }
 
-func TestExtensionObjectRawBodyErrors(t *testing.T) {
+func TestExtensionObjectBodyErrors(t *testing.T) {
 	wire := unknownExtensionObjectBytes([]byte{1, 2, 3})
 	for n := 0; n < len(wire); n++ {
-		e := ExtensionObject{Value: &AnonymousIdentityToken{}, RawBody: []byte{9}}
+		e := ExtensionObject{Value: &AnonymousIdentityToken{}, body: &[]byte{9}}
 		_, err := e.Decode(wire[:n])
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "prefix length %d", n)
 		require.Nil(t, e.Value)
-		require.Nil(t, e.RawBody)
+		require.Nil(t, e.Body())
 	}
 
 	// The complete body still contains a truncated registered structure.
@@ -190,7 +190,7 @@ func TestExtensionObjectRawBodyErrors(t *testing.T) {
 	_, err := e.Decode(malformed)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.IsType(t, &AnonymousIdentityToken{}, e.Value)
-	require.Nil(t, e.RawBody)
+	require.Nil(t, e.Body())
 }
 
 func TestExtensionObjectDecodedValuePreferred(t *testing.T) {
@@ -199,7 +199,7 @@ func TestExtensionObjectDecodedValuePreferred(t *testing.T) {
 		e := NewExtensionObject(value)
 		want, err := e.Encode()
 		require.NoError(t, err)
-		e.RawBody = []byte{0xff}
+		e.body = &[]byte{0xff}
 		e.UpdateMask()
 		got, err := e.Encode()
 		require.NoError(t, err)
@@ -209,6 +209,36 @@ func TestExtensionObjectDecodedValuePreferred(t *testing.T) {
 		_, err = decoded.Decode(got)
 		require.NoError(t, err)
 		require.Equal(t, value, decoded.Value)
-		require.Nil(t, decoded.RawBody)
+		require.Nil(t, decoded.Body())
 	}
+}
+
+// TestExtensionObjectComparable keeps ExtensionObject usable with == and as
+// a map key, as it was before it kept the body of an unknown type.
+func TestExtensionObjectComparable(t *testing.T) {
+	var e ExtensionObject
+	_, err := e.Decode(unknownExtensionObjectBytes([]byte{1, 2, 3}))
+	require.NoError(t, err)
+	copied := e
+	require.True(t, copied == e)
+	require.False(t, ExtensionObject{} == e)
+	seen := map[ExtensionObject]bool{e: true}
+	require.True(t, seen[copied])
+}
+
+// emptyValueStruct has no fields, so it encodes to an empty body.
+type emptyValueStruct struct{}
+
+// TestExtensionObjectEmptyBodyOfValueRegisteredType decodes an empty body of
+// a type registered by value rather than by pointer. Deciding whether to keep
+// the empty body must not instantiate the type, which panics for a value.
+func TestExtensionObjectEmptyBodyOfValueRegisteredType(t *testing.T) {
+	RegisterExtensionObject(NewFourByteNodeID(2, 60002), emptyValueStruct{})
+	wire := []byte{0x01, 0x02, 0x62, 0xea, ExtensionObjectBinary, 0, 0, 0, 0}
+	var e ExtensionObject
+	n, err := e.Decode(wire)
+	require.NoError(t, err)
+	require.Equal(t, len(wire), n)
+	require.Nil(t, e.Value)
+	require.Nil(t, e.Body())
 }

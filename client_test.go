@@ -113,7 +113,7 @@ func TestUpdateReadResponseStatus(t *testing.T) {
 		if wantErr != nil {
 			require.ErrorIs(t, err, wantErr)
 			require.Nil(t, eo.Value)
-			require.Nil(t, eo.RawBody)
+			require.Nil(t, eo.Body())
 		} else {
 			require.NoError(t, err)
 		}
@@ -159,15 +159,6 @@ func TestUpdateReadResponseStatus(t *testing.T) {
 			value: ua.MustVariant(&ua.ExtensionObject{
 				TypeID:       ua.NewFourByteExpandedNodeID(2, 60000),
 				EncodingMask: ua.ExtensionObjectBinary,
-			}),
-			unknown: true,
-		},
-		{
-			name: "raw-body-not-binary",
-			value: ua.MustVariant(&ua.ExtensionObject{
-				TypeID:       ua.NewFourByteExpandedNodeID(2, 60000),
-				EncodingMask: ua.ExtensionObjectXML,
-				RawBody:      []byte{},
 			}),
 			unknown: true,
 		},

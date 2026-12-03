@@ -1157,8 +1157,7 @@ func updateReadResponseStatus(res *ua.ReadResponse) {
 			continue
 		}
 		val := dv.Value.Value()
-		if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil &&
-			!(eo.EncodingMask == ua.ExtensionObjectBinary && eo.RawBody != nil) {
+		if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil && eo.Body() == nil {
 			dv.Status = ua.StatusBadDataTypeIDUnknown
 		}
 	}

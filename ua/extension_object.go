@@ -36,10 +36,11 @@ type ExtensionObject struct {
 	EncodingMask uint8
 	TypeID       *ExpandedNodeID
 	Value        interface{}
-	// RawBody owns the binary body of an unregistered type, leaving Value nil.
-	// Nil means unavailable; a nonnil empty slice means an empty body.
-	// Encode prefers Value when it is populated.
-	RawBody []byte
+
+	// body is the undecoded binary body of an extension object whose type
+	// is not registered. It is nil when there is none; see Body. It is a
+	// pointer so that ExtensionObject stays comparable.
+	body *[]byte
 }
 
 func NewExtensionObject(value interface{}) *ExtensionObject {
@@ -51,6 +52,21 @@ func NewExtensionObject(value interface{}) *ExtensionObject {
 	return e
 }
 
+// Body returns the undecoded binary body of an extension object whose type
+// is not registered with RegisterExtensionObject, so that the caller can
+// decode it. The bytes are the encoded structure without the type id,
+// encoding mask and length prefix; an empty body is a non-nil empty slice.
+// It returns nil when the body was decoded into Value, for an empty
+// extension object, a null or XML body, and for an object that was not
+// decoded. The slice is owned by the extension object and must not be
+// modified. Encode writes it back unchanged when Value is nil.
+func (e *ExtensionObject) Body() []byte {
+	if e.body == nil {
+		return nil
+	}
+	return *e.body
+}
+
 func (e *ExtensionObject) Decode(b []byte) (int, error) {
 	return e.decode(b, 0)
 }
@@ -58,7 +74,7 @@ func (e *ExtensionObject) Decode(b []byte) (int, error) {
 // decode implements nestedDecoder.
 func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 	e.Value = nil
-	e.RawBody = nil
+	e.body = nil
 	buf := newBuffer(b, depth)
 	e.TypeID = new(ExpandedNodeID)
 	buf.ReadStruct(e.TypeID)
@@ -70,8 +86,8 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 
 	length := buf.ReadUint32()
 	if length == 0 || length == 0xffffffff || buf.Error() != nil {
-		if length == 0 && buf.Error() == nil && e.EncodingMask == ExtensionObjectBinary && eotypes.New(e.TypeID.NodeID) == nil {
-			e.RawBody = make([]byte, 0)
+		if length == 0 && buf.Error() == nil && e.EncodingMask == ExtensionObjectBinary && !eotypes.has(e.TypeID.NodeID) {
+			e.body = &[]byte{}
 		}
 		return buf.Pos(), buf.Error()
 	}
@@ -94,7 +110,8 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 	if e.Value == nil {
 		debug.Printf("ua: unknown extension object %s", typeID)
 		if e.EncodingMask == ExtensionObjectBinary {
-			e.RawBody = append([]byte(nil), body.Bytes()...)
+			b := append([]byte(nil), body.Bytes()...)
+			e.body = &b
 		}
 		return buf.Pos(), buf.Error()
 	}
@@ -113,9 +130,9 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 	if e.EncodingMask == ExtensionObjectEmpty {
 		return buf.Bytes(), buf.Error()
 	}
-	if e.EncodingMask == ExtensionObjectBinary && e.Value == nil && e.RawBody != nil {
-		buf.WriteUint32(uint32(len(e.RawBody)))
-		buf.Write(e.RawBody)
+	if e.EncodingMask == ExtensionObjectBinary && e.Value == nil && e.body != nil {
+		buf.WriteUint32(uint32(len(*e.body)))
+		buf.Write(*e.body)
 		return buf.Bytes(), buf.Error()
 	}
 
@@ -130,7 +147,7 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 }
 
 func (e *ExtensionObject) UpdateMask() {
-	if e.Value == nil && e.RawBody != nil {
+	if e.Value == nil && e.body != nil {
 		e.EncodingMask = ExtensionObjectBinary
 	} else if e.Value == nil {
 		e.EncodingMask = ExtensionObjectEmpty
