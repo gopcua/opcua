@@ -32,11 +32,19 @@ type Subscription struct {
 	Notifs                    chan<- *PublishNotificationData
 	params                    *SubscriptionParameters
 	paramsMu                  sync.Mutex
-	items                     map[uint32]*monitoredItem
-	itemsMu                   sync.Mutex
-	lastSeq                   uint32
-	nextSeq                   uint32
-	c                         ClientInterface
+	// generation counts the client's recreations of the subscription
+	// (guarded by paramsMu). A server restart can hand the replacement the
+	// old numeric ID, so only the generation tells the two apart.
+	generation uint64
+	// recreateMu is held for writing while the client recreates the
+	// subscription; a cleanup of monitored items holds it for reading, so
+	// its check and its delete cannot straddle a recreation.
+	recreateMu sync.RWMutex
+	items      map[uint32]*monitoredItem
+	itemsMu    sync.Mutex
+	lastSeq    uint32
+	nextSeq    uint32
+	c          ClientInterface
 }
 
 type SubscriptionParameters struct {
@@ -86,6 +94,13 @@ func (s *Subscription) ID() uint32 {
 	s.paramsMu.Lock()
 	defer s.paramsMu.Unlock()
 	return s.SubscriptionID
+}
+
+// idAndGeneration returns ID and the recreation generation in one step.
+func (s *Subscription) idAndGeneration() (uint32, uint64) {
+	s.paramsMu.Lock()
+	defer s.paramsMu.Unlock()
+	return s.SubscriptionID, s.generation
 }
 
 // Cancel stops the subscription and removes it
@@ -160,8 +175,9 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 	stats.Subscription().Add("MonitoredItems", int64(len(items)))
 
 	// Part 4, 5.13.2.2 CreateMonitoredItems Service Parameters
+	subID, gen := s.idAndGeneration()
 	req := &ua.CreateMonitoredItemsRequest{
-		SubscriptionID:     s.ID(),
+		SubscriptionID:     subID,
 		TimestampsToReturn: ts,
 		ItemsToCreate:      items,
 	}
@@ -188,14 +204,14 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 
 	// Part 4 requires one result in request order for each requested item.
 	if len(res.Results) != len(items) {
-		return nil, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items))
+		return nil, s.deleteUnreportedItems(ctx, subID, gen, res, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items)))
 	}
 
 	// Reject nil entries before an earlier valid entry can change the item map.
 	for i, result := range res.Results {
 		// A nil result cannot provide status or a server-assigned item identity.
 		if result == nil {
-			return nil, errors.Errorf("monitor returned nil result at index %d", i)
+			return nil, s.deleteUnreportedItems(ctx, subID, gen, res, errors.Errorf("monitor returned nil result at index %d", i))
 		}
 	}
 
@@ -218,6 +234,75 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 		}
 	}
 	return res, nil
+}
+
+// deleteUnreportedItems deletes on the server the items a malformed
+// CreateMonitoredItems reply reports as created. Monitor returns an error for
+// such a reply and keeps none of its items, so a caller that retries would
+// otherwise leave these behind on the server as duplicates. subID is the
+// subscription the items were created on: when a reconnect has recreated the
+// subscription since, its old items are gone with it and an ID in the reply
+// may belong to a restored item, so nothing is deleted. An ID the subscription
+// already monitors is left alone too. Items the server created but did not
+// report cannot be found and stay until the subscription is deleted. gen is
+// the recreation generation the items were created in: a server restart can
+// give the replacement the old subID, and the cleanup holds recreateMu, so
+// no recreation can start between its check and its delete.
+//
+// The delete gets its own request timeout, so a caller whose context expired
+// with the reply still has the items removed. It returns cause, joined with
+// an error when the cleanup failed or the server kept some of the items.
+func (s *Subscription) deleteUnreportedItems(ctx context.Context, subID uint32, gen uint64, res *ua.CreateMonitoredItemsResponse, cause error) error {
+	s.recreateMu.RLock()
+	defer s.recreateMu.RUnlock()
+	seen := make(map[uint32]bool)
+	var ids []uint32
+	s.itemsMu.Lock()
+	for _, result := range res.Results {
+		if result == nil || result.StatusCode != ua.StatusOK || seen[result.MonitoredItemID] {
+			continue
+		}
+		seen[result.MonitoredItemID] = true
+		if _, known := s.items[result.MonitoredItemID]; known {
+			continue
+		}
+		ids = append(ids, result.MonitoredItemID)
+	}
+	s.itemsMu.Unlock()
+	if len(ids) == 0 {
+		return cause
+	}
+	if id, g := s.idAndGeneration(); id != subID || g != gen {
+		return errors.Join(cause, errors.Errorf("subscription %d was recreated as %d: not deleting the %d monitored items the reply reported", subID, id, len(ids)))
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.c.RequestTimeout())
+	defer cancel()
+	req := &ua.DeleteMonitoredItemsRequest{
+		SubscriptionID:   subID,
+		MonitoredItemIDs: ids,
+	}
+	var dres *ua.DeleteMonitoredItemsResponse
+	err := s.c.Send(ctx, req, func(v ua.Response) error {
+		return safeAssign(v, &dres)
+	})
+	if err != nil {
+		return errors.Join(cause, errors.Errorf("deleting the %d monitored items the reply reported: %w", len(ids), err))
+	}
+	if dres == nil || len(dres.Results) != len(ids) {
+		return errors.Join(cause, errors.Errorf("deleting the %d monitored items the reply reported: malformed reply", len(ids)))
+	}
+	var kept []uint32
+	for i, status := range dres.Results {
+		// Bad_MonitoredItemIdInvalid: the server does not hold the item, which is what the delete is for.
+		if status != ua.StatusOK && status != ua.StatusBadMonitoredItemIDInvalid {
+			kept = append(kept, ids[i])
+		}
+	}
+	if len(kept) > 0 {
+		return errors.Join(cause, errors.Errorf("the server kept monitored items %v the reply reported", kept))
+	}
+	return cause
 }
 
 func (s *Subscription) Unmonitor(ctx context.Context, monitoredItemIDs ...uint32) (*ua.DeleteMonitoredItemsResponse, error) {

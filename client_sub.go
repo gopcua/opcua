@@ -99,6 +99,14 @@ func (c *Client) recreateSubscription(ctx context.Context, id uint32) error {
 		return ua.StatusBadSubscriptionIDInvalid
 	}
 
+	// A cleanup of monitored items (see deleteUnreportedItems) must not
+	// cross into the replacement, which can get the old numeric ID back.
+	sub.recreateMu.Lock()
+	defer sub.recreateMu.Unlock()
+	sub.paramsMu.Lock()
+	sub.generation++
+	sub.paramsMu.Unlock()
+
 	sub.recreate_delete(ctx)
 
 	// the subscription stays registered under its old id until the replacement
