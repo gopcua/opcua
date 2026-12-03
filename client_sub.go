@@ -485,8 +485,11 @@ func (c *Client) publish(ctx context.Context) error {
 
 	// send the next publish request
 	// note that res contains data even if an error was returned
-	res, err := c.sendPublishRequest(ctx)
+	res, err := c.sendPublishFunc(ctx)
 	stats.RecordError(err)
+	if err == nil {
+		c.publishFaultBackoff = 0
+	}
 	switch {
 	case err == io.EOF:
 		dlog.Printf("eof: pausing publish loop")
@@ -539,6 +542,25 @@ func (c *Client) publish(ctx context.Context) error {
 		}
 		dlog.Printf("error: %s", err)
 		return err
+
+	case err != nil && res == nil && publishFaultLeavesChannel(err):
+		// The server answered the Publish with a ServiceFault such as
+		// Bad_ResourceUnavailable. uasc hands it to this request only, not to
+		// the reconnect monitor, so a paused loop would stay parked while the
+		// client stays connected and its subscriptions go silent. Retry after
+		// a backoff instead.
+		c.publishFaultBackoff = min(max(2*c.publishFaultBackoff, c.publishFaultBackoffMin), c.publishFaultBackoffMax)
+		dlog.Printf("error: retrying in %s: %s", c.publishFaultBackoff, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.publishFaultBackoff):
+		case <-c.wakech:
+			// A pause or a resume (after a reconnect: a new session) ends
+			// the wait; the loop re-checks publishPaused next.
+			c.publishFaultBackoff = 0
+		}
+		return nil
 
 	case err != nil:
 		dlog.Printf("error: unexpected error. Do we need to stop the publish loop?: %s", err)
@@ -621,6 +643,32 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 		SubscriptionID: res.SubscriptionID,
 		SequenceNumber: res.NotificationMessage.SequenceNumber,
 	})
+}
+
+// publishFaultLeavesChannel reports whether err is a service result that
+// leaves the secure channel and the session usable. The statuses that end
+// them (uasc's channelLost) reach the reconnect monitor, which resumes the
+// publish loop after the reconnect; any other error is not a ServiceFault.
+func publishFaultLeavesChannel(err error) bool {
+	var code ua.StatusCode
+	if !errors.As(err, &code) {
+		return false
+	}
+	switch code {
+	case ua.StatusBadSecureChannelIDInvalid,
+		ua.StatusBadSecureChannelClosed,
+		ua.StatusBadSecureChannelTokenUnknown,
+		ua.StatusBadSessionIDInvalid,
+		ua.StatusBadSessionClosed,
+		ua.StatusBadSessionNotActivated,
+		ua.StatusBadSubscriptionIDInvalid,
+		ua.StatusBadCertificateInvalid,
+		ua.StatusBadConnectionClosed,
+		ua.StatusBadServerNotConnected,
+		ua.StatusBadNotConnected:
+		return false
+	}
+	return true
 }
 
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {
