@@ -281,7 +281,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 				c.subMux.Unlock()
 
 				if !dup {
-					c.notifySubscription(ctx, sub, res.NotificationMessage)
+					c.notifySubscription(ctx, sub, req.SubscriptionID, res.NotificationMessage)
 				}
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
 
@@ -384,21 +384,16 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
+// notifySubscription labels each notification with subID, the ID the
+// notifications were published for: a reconnect that recreates sub changes
+// sub's ID concurrently.
+func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, subID uint32, notif *ua.NotificationMessage) {
 	// todo(fs): response.Results contains the status codes of which messages were
 	// todo(fs): were successfully removed from the transmission queue on the server.
 	// todo(fs): The client sent the list of ids in the *previous* PublishRequest.
 	// todo(fs): If we want to handle them then we probably need to keep track
 	// todo(fs): of the message ids we have ack'ed.
 	// todo(fs): see discussion in https://github.com/gopcua/opcua/issues/337
-
-	// the id is read under subMux because recreateSubscription's
-	// recreate_create writes it while holding the lock, and the publish loop
-	// reaches this function after releasing it. The lock covers the read
-	// alone: sub.notify below sends on a channel the application reads.
-	c.subMux.RLock()
-	subID := sub.SubscriptionID
-	c.subMux.RUnlock()
 
 	if notif == nil {
 		sub.notify(ctx, &PublishNotificationData{
@@ -747,7 +742,7 @@ func (c *Client) publish(ctx context.Context) error {
 			return nil
 		}
 
-		c.notifySubscription(ctx, sub, res.NotificationMessage)
+		c.notifySubscription(ctx, sub, res.SubscriptionID, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
 	}
 
