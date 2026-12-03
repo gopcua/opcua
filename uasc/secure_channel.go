@@ -178,6 +178,8 @@ type SecureChannel struct {
 	// closing is channel used to indicate to go routines that the secure channel is closing
 	closing      chan struct{}
 	disconnected chan struct{}
+	// disconnectOnce closes disconnected exactly once (see markDisconnected).
+	disconnectOnce sync.Once
 
 	// startDispatcher ensures only one dispatcher is running
 	startDispatcher sync.Once
@@ -333,6 +335,19 @@ func newSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, kind channelKi
 	return s, nil
 }
 
+// markDisconnected closes disconnected once.
+func (s *SecureChannel) markDisconnected() {
+	s.disconnectOnce.Do(func() { close(s.disconnected) })
+}
+
+// Disconnected returns a channel that is closed once the receive loop of the
+// secure channel has ended or is about to end: the connection is closed or the
+// channel was closed. It is closed before the io.EOF that ends the loop is
+// reported on the error channel.
+func (s *SecureChannel) Disconnected() <-chan struct{} {
+	return s.disconnected
+}
+
 func (s *SecureChannel) RemoteAddr() net.Addr {
 	return s.c.TCPConn.RemoteAddr()
 }
@@ -350,9 +365,7 @@ func (s *SecureChannel) dispatcher() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	defer func() {
-		close(s.disconnected)
-	}()
+	defer s.markDisconnected()
 
 	for {
 		select {
@@ -360,6 +373,11 @@ func (s *SecureChannel) dispatcher() {
 			return
 		default:
 			msg := s.Receive(ctx)
+			if msg.Err == io.EOF {
+				// Mark the channel gone before reporting it, so a monitor
+				// that drops the report still sees it through Disconnected.
+				s.markDisconnected()
+			}
 			if msg.Err != nil && msg.isChannelError() {
 				select {
 				case <-s.closing:
@@ -612,7 +630,10 @@ func (s *SecureChannel) hasHandler(reqID uint32) bool {
 func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	// read a full message from the underlying conn.
 	b, err := s.c.Receive()
-	if err == io.EOF || (err == nil && len(b) == 0) {
+	// A connection closed on our side (see abortPartialMessage) ends like
+	// one the peer closed: every later read fails at once, and the dispatcher
+	// stops only on io.EOF.
+	if err == io.EOF || errors.Is(err, net.ErrClosed) || (err == nil && len(b) == 0) {
 		return nil, io.EOF
 	}
 	// do not wrap this error since it hides conn error
@@ -1339,12 +1360,24 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		return nil, err
 	}
 
+	// Once part of the message is on the wire, a failure leaves the peer
+	// waiting for the rest: after a chunk cut off mid-write it reads the
+	// next message's bytes as the rest of the chunk, after whole chunks it
+	// keeps an unfinished message. Close the connection then, so the
+	// reconnect path takes over instead of reusing it.
+	fail := func(written bool, err error) (<-chan *MessageBody, error) {
+		cleanupHandler()
+		if written {
+			s.abortPartialMessage(reqID, err)
+		}
+		return nil, err
+	}
+
 	// Each chunk keeps the service timeout, capped by the absolute caller deadline.
 	for i, chunk := range chunks {
 		// Cancellation between chunks must also remove the response handler.
 		if err := ctx.Err(); err != nil {
-			cleanupHandler()
-			return nil, err
+			return fail(i > 0, err)
 		}
 
 		if i > 0 { // fix sequence number on subsequent chunks
@@ -1354,8 +1387,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 
 		chunk, err = instance.signAndEncrypt(m, chunk)
 		if err != nil {
-			cleanupHandler()
-			return nil, err
+			return fail(i > 0, err)
 		}
 
 		// Signing/encoding time must not extend the caller's deadline.
@@ -1366,8 +1398,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 
 		// Check deadline setup rather than silently attempting an unbounded write.
 		if err := s.setWriteDeadline(deadline); err != nil {
-			cleanupHandler()
-			return nil, err
+			return fail(i > 0, err)
 		}
 
 		// Always clear the write deadline, including on a failed chunk send.
@@ -1377,20 +1408,17 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 
 		// Preserve the write failure if resetting the deadline also fails.
 		if err != nil {
-			cleanupHandler()
-			return nil, err
-		}
-
-		// A failed reset must not leave a stale deadline silently attached to the connection.
-		if clearErr != nil {
-			cleanupHandler()
-			return nil, clearErr
+			return fail(i > 0 || n > 0, err)
 		}
 
 		// A partial chunk is a failed request, not a successfully registered response wait.
 		if n != len(chunk) {
-			cleanupHandler()
-			return nil, io.ErrShortWrite
+			return fail(true, io.ErrShortWrite)
+		}
+
+		// A failed reset must not leave a stale deadline silently attached to the connection.
+		if clearErr != nil {
+			return fail(i < len(chunks)-1, clearErr)
 		}
 
 		instance.bytesSent.Add(uint64(n))
@@ -1418,10 +1446,19 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 	}
 
 	var bytesSent int
+	// See sendAsyncWithTimeout: a message cut off on the wire breaks the
+	// framing of the connection.
+	fail := func(written bool, err error) (int, error) {
+		if written {
+			s.abortPartialMessage(reqID, err)
+		}
+		return bytesSent, err
+	}
+
 	for i, chunk := range chunks {
 		select {
 		case <-ctx.Done():
-			return bytesSent, ctx.Err()
+			return fail(i > 0, ctx.Err())
 		default:
 		}
 
@@ -1438,17 +1475,17 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 		// security footer covers the whole encoded chunk.
 		chunk, err = instance.signAndEncrypt(m, chunk)
 		if err != nil {
-			return bytesSent, err
+			return fail(i > 0, err)
 		}
 
 		// UASC writes are expected to flush complete chunks. Treat short writes as
 		// a hard error instead of silently truncating the response stream.
 		n, err := s.c.Write(chunk)
 		if err != nil {
-			return bytesSent, err
+			return fail(i > 0 || n > 0, err)
 		}
 		if len(chunk) != n {
-			return bytesSent, errors.Errorf("uasc: incomplete message %T sent len=%d sent=%d", body, len(chunk), n)
+			return fail(true, errors.Errorf("uasc: incomplete message %T sent len=%d sent=%d", body, len(chunk), n))
 		}
 
 		bytesSent += n
@@ -1582,6 +1619,15 @@ func (s *SecureChannel) close() error {
 	}
 
 	return io.EOF
+}
+
+// abortPartialMessage closes the connection after a failure left part of
+// a message on the wire, which the peer would otherwise wait to complete
+// (see sendAsyncWithTimeout). Closing it ends the receive loop (readChunk
+// reports it as io.EOF) and hands over to the reconnect path.
+func (s *SecureChannel) abortPartialMessage(reqID uint32, cause error) {
+	debug.Printf("uasc %d/%d: closing the connection after a partial message: %v", s.c.ID(), reqID, cause)
+	_ = s.c.Close()
 }
 
 func (s *SecureChannel) setWriteDeadline(t time.Time) error {
