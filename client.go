@@ -627,6 +627,21 @@ func (c *Client) monitor(ctx context.Context) {
 				<-c.sechanErr
 			}
 
+			// The drain can also drop the io.EOF of the channel the
+			// reconnect just opened, for example when a send cut a message
+			// off and closed it. Report it again, so the client does not
+			// stay Connected on a closed channel.
+			if sc := c.SecureChannel(); sc != nil {
+				select {
+				case <-sc.Disconnected():
+					select {
+					case c.sechanErr <- io.EOF:
+					default:
+					}
+				default:
+				}
+			}
+
 			switch {
 			case activeSubs > 0:
 				dlog.Printf("resuming %d subscriptions", activeSubs)
