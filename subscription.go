@@ -24,7 +24,9 @@ const (
 )
 
 type Subscription struct {
-	SubscriptionID            uint32
+	SubscriptionID uint32
+	// The Revised* fields are retained for compatibility. Use
+	// RevisedParameters for concurrent access.
 	RevisedPublishingInterval time.Duration
 	RevisedLifetimeCount      uint32
 	RevisedMaxKeepAliveCount  uint32
@@ -44,6 +46,15 @@ type SubscriptionParameters struct {
 	MaxKeepAliveCount          uint32
 	MaxNotificationsPerPublish uint32
 	Priority                   uint8
+}
+
+// RevisedSubscriptionParameters holds the subscription parameters as the
+// server revised them in its last CreateSubscription or ModifySubscription
+// response.
+type RevisedSubscriptionParameters struct {
+	PublishingInterval time.Duration
+	LifetimeCount      uint32
+	MaxKeepAliveCount  uint32
 }
 
 type monitoredItem struct {
@@ -136,11 +147,11 @@ func (s *Subscription) ModifySubscription(ctx context.Context, params Subscripti
 	// update subscription parameters
 	s.paramsMu.Lock()
 	s.params = &params
-	s.paramsMu.Unlock()
 	// update revised subscription parameters
 	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval) * time.Millisecond
 	s.RevisedLifetimeCount = res.RevisedLifetimeCount
 	s.RevisedMaxKeepAliveCount = res.RevisedMaxKeepAliveCount
+	s.paramsMu.Unlock()
 
 	return res, nil
 }
@@ -317,8 +328,23 @@ func (s *Subscription) SetTriggering(ctx context.Context, triggeringItemID uint3
 	return res, err
 }
 
+// RevisedParameters returns the parameters the server revised for the
+// subscription. They may change when ModifySubscription runs or when automatic
+// reconnect recreates the subscription; the three values always come from the
+// same server response.
+func (s *Subscription) RevisedParameters() RevisedSubscriptionParameters {
+	s.paramsMu.Lock()
+	defer s.paramsMu.Unlock()
+	return RevisedSubscriptionParameters{
+		PublishingInterval: s.RevisedPublishingInterval,
+		LifetimeCount:      s.RevisedLifetimeCount,
+		MaxKeepAliveCount:  s.RevisedMaxKeepAliveCount,
+	}
+}
+
 func (s *Subscription) publishTimeout() time.Duration {
-	timeout := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval // expected keepalive interval
+	revised := s.RevisedParameters()
+	timeout := time.Duration(revised.MaxKeepAliveCount) * revised.PublishingInterval // expected keepalive interval
 	if timeout > uasc.MaxTimeout {
 		return uasc.MaxTimeout
 	}
@@ -443,9 +469,11 @@ func (s *Subscription) recreate_create(ctx context.Context) error {
 	dlog.SetPrefix(fmt.Sprintf("sub %d: recreate: ", res.SubscriptionID))
 
 	s.SubscriptionID = res.SubscriptionID
+	s.paramsMu.Lock()
 	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval) * time.Millisecond
 	s.RevisedLifetimeCount = res.RevisedLifetimeCount
 	s.RevisedMaxKeepAliveCount = res.RevisedMaxKeepAliveCount
+	s.paramsMu.Unlock()
 	s.lastSeq = 0
 	s.nextSeq = 1
 
