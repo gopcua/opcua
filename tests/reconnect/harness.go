@@ -1171,6 +1171,9 @@ func (s *server) answer(connID int, req ua.Request) ua.Response {
 	if usesSession(serviceName(req)) && !s.rec.isActivated(connID) {
 		return newServiceFault(h, ua.StatusBadSessionNotActivated)
 	}
+	if _, isRead := req.(*ua.ReadRequest); isRead && s.opts.RefuseReadAfterDrop && s.rec.isDropStarted() {
+		return newServiceFault(h, ua.StatusBadServerHalted)
+	}
 	switch r := req.(type) {
 	case *ua.CreateSessionRequest:
 		return &ua.CreateSessionResponse{
@@ -1522,6 +1525,11 @@ func anonymousAuthEndpoint(url string) *ua.EndpointDescription {
 type runOptions struct {
 	// RefuseAfterDrop closes every connection accepted once the drop has started.
 	RefuseAfterDrop bool
+	// RefuseReadAfterDrop answers every Read with Bad_ServerHalted once the
+	// drop has started. The connection, the secure channel and the
+	// activation still succeed, so a client that restores its Session then
+	// fails at UpdateNamespaces, a step after the channel is open.
+	RefuseReadAfterDrop bool
 	// RefusesTransfer selects the other server this package scripts: one that
 	// answers TransferSubscriptions with Bad_ServiceUnsupported, as gopcua's
 	// own server does, and that still holds the notification it withheld, so a
