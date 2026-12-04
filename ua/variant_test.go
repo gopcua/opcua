@@ -179,6 +179,30 @@ func TestVariant(t *testing.T) {
 			},
 		},
 		{
+			Name:   "ByteString array",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03, 0x04}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x02, 0x00, 0x00, 0x00,
+				0x03, 0x04,
+			},
+		},
+		{
+			Name:   "ByteString array with different lengths",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x01, 0x00, 0x00, 0x00,
+				0x03,
+			},
+		},
+		{
 			Name:   "XMLElement",
 			Struct: MustVariant(XMLElement("abc")),
 			Bytes: []byte{
@@ -658,6 +682,14 @@ func TestSet(t *testing.T) {
 			},
 		},
 		{
+			v: [][]byte{{0xca, 0xfe}, {0xaf}},
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: 2,
+				value:       [][]byte{{0xca, 0xfe}, {0xaf}},
+			},
+		},
+		{
 			v: ByteArray{0xca, 0xfe},
 			va: &Variant{
 				mask:        byte(VariantArrayValues | TypeIDByte),
@@ -797,10 +829,30 @@ func TestSliceDim(t *testing.T) {
 			dim: []int32{3, 0},
 			len: 0,
 		},
+		{
+			v:   [][]byte{{0, 1}, {9}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2},
+			len: 2,
+		},
+		{
+			v:   [][][]byte{{{1}, {2, 3}}, {{4, 5, 6}, {}}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2, 2},
+			len: 4,
+		},
 
 		// error flows
 		{
 			v:   [][]int{{1, 1}, {2, 2, 2}, {3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   []ByteArray{{1}, {2, 3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   [][][]byte{{{1}}, {{2}, {3}}},
 			err: errUnbalancedSlice,
 		},
 	}
