@@ -152,6 +152,20 @@ func TestPublishAnsweredOnTheNewChannelAfterReactivation(t *testing.T) {
 		return
 	}
 
+	// The stimulus, before the scored Publish: Send returns only once the
+	// Publish is answered or respond has passed, so a write after it would
+	// come too late to owe that Publish anything. The write hands the
+	// subscription the notification that owes the next Publish an answer.
+	// It goes through the namespace, the fixture's own path, not through
+	// either client, so it cannot lean on the channel the row is about to
+	// score. Without it the subscription sits in the keep-alive state and
+	// owes a Publish no answer until the keep-alive counter expires - the
+	// client's default MaxKeepAliveCount is 3000, about 300 s at this
+	// interval, sixty times respond (OPC 10000-4 §5.14.1.2, state table,
+	// transitions 13/15/16) - and the row would be waiting on a timer no
+	// server owes it within the bound.
+	h.ns.SetValue(tag, int32(1))
+
 	// The scored Publish: sent on the new channel, answered on it.
 	pctx, pcancel := context.WithTimeout(ctx, respond)
 	defer pcancel()
@@ -168,18 +182,6 @@ func TestPublishAnsweredOnTheNewChannelAfterReactivation(t *testing.T) {
 		}
 		return nil
 	})
-
-	// The stimulus: the Publish is queued first, then the subscription is
-	// handed the notification that owes it an answer. The write goes
-	// through the namespace, the fixture's own path, not through either
-	// client, so it cannot lean on the channel the row is about to score.
-	// Without it the subscription sits in the keep-alive state and owes the
-	// queued Publish no answer until the keep-alive counter expires - the
-	// client's default MaxKeepAliveCount is 3000, about 300 s at this
-	// interval, sixty times respond (OPC 10000-4 §5.14.1.2, state table,
-	// transitions 13/15/16) - and the row would be waiting on a timer no
-	// server owes it within the bound.
-	h.ns.SetValue(tag, int32(1))
 
 	right := answered && serviceResult == ua.StatusOK && subIDAnswered == subID
 
