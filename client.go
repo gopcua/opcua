@@ -194,6 +194,18 @@ type Client struct {
 	// publishFunc is c.publish; tests replace it to hold a publish open.
 	publishFunc func(ctx context.Context) error
 
+	// sendPublishFunc is c.sendPublishRequest; tests replace it to answer a
+	// Publish with a fault.
+	sendPublishFunc func(ctx context.Context) (*ua.PublishResponse, error)
+
+	// publishFaultBackoff is the wait before the next Publish after a
+	// ServiceFault that leaves the channel and the session usable, growing
+	// from publishFaultBackoffMin to publishFaultBackoffMax; 0 after a good
+	// Publish. Only the publish loop uses it.
+	publishFaultBackoff    time.Duration
+	publishFaultBackoffMin time.Duration
+	publishFaultBackoffMax time.Duration
+
 	// wakech nudges the publish loop to re-check publishPaused. It only carries
 	// a "something may have changed" hint, never state, so wake-ups are safe to
 	// coalesce or drop.
@@ -249,6 +261,9 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 	c.pauseSubscriptions(context.Background())
 	c.publishFunc = c.publish
+	c.sendPublishFunc = c.sendPublishRequest
+	c.publishFaultBackoffMin = time.Second
+	c.publishFaultBackoffMax = 30 * time.Second
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)
