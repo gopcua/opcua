@@ -15,6 +15,10 @@ import (
 var (
 	// MaxVariantArrayLength sets a limit on the number of elements in array
 	MaxVariantArrayLength = 0xffff
+
+	// MaxVariantArrayDimensions sets a limit on the number of dimensions of
+	// a multi-dimensional array. The default is 32.
+	MaxVariantArrayDimensions = 32
 )
 
 const (
@@ -116,7 +120,12 @@ func (m *Variant) Value() interface{} {
 
 // Decode implements the codec interface.
 func (m *Variant) Decode(b []byte) (int, error) {
-	buf := NewBuffer(b)
+	return m.decode(b, 0)
+}
+
+// decode implements nestedDecoder.
+func (m *Variant) decode(b []byte, depth int) (int, error) {
+	buf := newBuffer(b, depth)
 	m.mask = buf.ReadByte()
 
 	// a null value specifies that no other fields are encoded
@@ -172,6 +181,11 @@ func (m *Variant) Decode(b []byte) (int, error) {
 		if m.arrayDimensionsLength < 0 {
 			return buf.Pos(), StatusBadEncodingLimitsExceeded
 		}
+		// the number of dimensions is an implementation limit, see
+		// MaxVariantArrayDimensions
+		if int(m.arrayDimensionsLength) > MaxVariantArrayDimensions {
+			return buf.Pos(), StatusBadEncodingLimitsExceeded
+		}
 		// arrayDimensionsLength comes straight off the wire and sizes the
 		// allocation below. Each dimension is an Int32 on the wire, so a
 		// count larger than the remaining bytes divided by four can never
@@ -199,13 +213,26 @@ func (m *Variant) Decode(b []byte) (int, error) {
 
 	// validate that the total number of elements
 	// matches the product of the array dimensions
+	//
+	// The product is accumulated in an int64 and the loop stops as soon as
+	// it exceeds the array length: an int32 product overflows for dimensions
+	// like [4, 1073741825] and wraps to the array length, accepting
+	// dimensions inconsistent with the array length. OPC 10000-6 §5.2.2.16
+	// requires the decoder to reject them. All dimensions are
+	// greater than zero and arrayLength is at most MaxVariantArrayLength,
+	// so the product never decreases and the int64 cannot overflow.
 	if m.arrayDimensionsLength > 0 {
-		count := int32(1)
+		count := int64(1)
 		for i := range m.arrayDimensions {
-			count *= m.arrayDimensions[i]
+			count *= int64(m.arrayDimensions[i])
+			if count > int64(m.arrayLength) {
+				break
+			}
 		}
-		if count != m.arrayLength {
-			return buf.Pos(), errUnbalancedSlice
+		// Inconsistent dimensions make the message malformed
+		// (OPC 10000-6 §5.2.2.16): Bad_DecodingError.
+		if count != int64(m.arrayLength) {
+			return buf.Pos(), StatusBadDecodingError
 		}
 	}
 
@@ -322,12 +349,10 @@ func (m *Variant) decodeValue(buf *Buffer) interface{} {
 		buf.ReadStruct(v)
 		return v
 	case TypeIDVariant:
-		// todo(fs): limit recursion depth to 100
 		v := new(Variant)
 		buf.ReadStruct(v)
 		return v
 	case TypeIDDiagnosticInfo:
-		// todo(fs): limit recursion depth to 100
 		v := new(DiagnosticInfo)
 		buf.ReadStruct(v)
 		return v
@@ -436,6 +461,10 @@ func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
 
 // errUnbalancedSlice indicates a multi-dimensional array has different
 // number of elements on the same level.
+//
+// It is an encode-side error only: sliceDim returns it when a Go value
+// cannot be encoded as a consistent multi-dimensional array. The decode
+// side reports the same defect as StatusBadDecodingError.
 var errUnbalancedSlice = errors.New("unbalanced multi-dimensional array")
 
 // sliceDim determines the element type, dimensions and the total length

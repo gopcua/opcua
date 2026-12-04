@@ -185,6 +185,15 @@ type Client struct {
 	// https://github.com/gopcua/opcua/issues/895.
 	publishPaused atomic.Bool
 
+	// publishStateMu serializes resumeSubscriptions and pauseAfterPublishError.
+	publishStateMu sync.Mutex
+
+	// publishResumeGen counts calls to resumeSubscriptions.
+	publishResumeGen atomic.Uint64
+
+	// publishFunc is c.publish; tests replace it to hold a publish open.
+	publishFunc func(ctx context.Context) error
+
 	// wakech nudges the publish loop to re-check publishPaused. It only carries
 	// a "something may have changed" hint, never state, so wake-ups are safe to
 	// coalesce or drop.
@@ -239,6 +248,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		stateFunc:   cfg.stateFunc,
 	}
 	c.pauseSubscriptions(context.Background())
+	c.publishFunc = c.publish
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)
@@ -850,8 +860,9 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 
 		err := sc.VerifySessionSignature(res.ServerCertificate, nonce, res.ServerSignature.Signature)
 		if err != nil {
-			log.Printf("error verifying session signature: %s", err)
-			return nil
+			// The server did not prove possession of the certificate it sent,
+			// so the session shall not be used (OPC 10000-4 §6.1.8).
+			return errors.Errorf("error verifying session signature: %w", err)
 		}
 
 		// Ensure we have a valid identity token that the server will accept before trying to activate a session
@@ -914,8 +925,8 @@ func (c *Client) ActivateSession(ctx context.Context, s *Session) error {
 	stats.Client().Add("ActivateSession", 1)
 	sig, sigAlg, err := sc.NewSessionSignature(s.serverCertificate, s.serverNonce)
 	if err != nil {
-		log.Printf("error creating session signature: %s", err)
-		return nil
+		// Without a ClientSignature the request is not sent (OPC 10000-4 §5.6.3.1).
+		return errors.Errorf("error creating session signature: %w", err)
 	}
 
 	switch tok := s.cfg.UserIdentityToken.(type) {

@@ -27,6 +27,22 @@ import (
 const (
 	timeoutLeniency = 250 * time.Millisecond
 	MaxTimeout      = math.MaxUint32 * time.Millisecond
+
+	// The SequenceNumber wrap of OPC 10000-6 §6.7.2.4: a SequenceNumber
+	// "shall not wrap around until it is greater than 4 294 966 271
+	// (UInt32.MaxValue - 1024)" and the first number after the wrap "shall
+	// be less than 1024".
+	//
+	// maxSequenceNumber is the highest number the send side counts to
+	// before wrapping to 1 (see nextSequenceNumber).
+	maxSequenceNumber = math.MaxUint32 - 1023
+
+	// sequenceNumberWrapAfter and sequenceNumberWrapFloor bound the wrap the
+	// receive side accepts (see sequenceNumberSucceeds): any number greater
+	// than sequenceNumberWrapAfter may be followed by any number less than
+	// sequenceNumberWrapFloor.
+	sequenceNumberWrapAfter = math.MaxUint32 - 1024
+	sequenceNumberWrapFloor = 1024
 )
 
 type channelKind int
@@ -35,6 +51,11 @@ const (
 	client channelKind = iota
 	server
 )
+
+// maxUnfinishedMessages is the per-channel cap on request ids with an
+// unfinished message, i.e. buffered intermediate chunks. A conforming
+// peer has one unfinished message at a time: OPC 10000-6 §6.7.3.
+const maxUnfinishedMessages = 8
 
 // ResponseHandler handles the response of a service request and
 // is used by the client.
@@ -161,6 +182,22 @@ type SecureChannel struct {
 	requestID   uint32
 	requestIDMu sync.Mutex
 
+	// sendSequenceNumber is the SequenceNumber counter of the channel itself:
+	// all instances, i.e. all security tokens, draw from it since OPC
+	// 10000-6 §6.7.2.4 requires that a SequenceNumber "shall not be reused for
+	// any TokenId" and "does not reset when a new TokenId is issued".
+	//
+	// sendMu makes taking a message's SequenceNumber(s) and writing its
+	// chunks to the connection one step per channel: two instances of one
+	// channel hold two different instance locks, so without it a send on
+	// the old instance and one on the renewed instance could interleave and
+	// put a taken-but-lower number on the wire after a higher one, which
+	// receivers reject as a gap or a reuse. Senders take it before drawing
+	// the first number of a message and hold it until its last chunk is
+	// written, never while waiting for a response.
+	sendSequenceNumber uint32
+	sendMu             sync.Mutex
+
 	// instances maps secure channel IDs to a list to channel states
 	instances      map[uint32][]*channelInstance
 	activeInstance *channelInstance
@@ -175,9 +212,22 @@ type SecureChannel struct {
 	handlers   map[uint32]chan *MessageBody
 	handlersMu sync.Mutex
 
-	// chunks maintains a temporary list of chunks for a given request ID
-	chunks   map[uint32][]*MessageChunk
-	chunksMu sync.Mutex
+	// chunks buffers the chunks of unfinished messages, keyed by request
+	// ID. A buffered chunk holds a copy of its own data. chunkBytes is
+	// the body bytes buffered for that request ID. See maxUnfinishedMessages
+	// and maxMessageSize for the bounds on both maps.
+	chunks     map[uint32][]*MessageChunk
+	chunkBytes map[uint32]uint64
+	chunksMu   sync.Mutex
+
+	// recvSequence is the SequenceNumber of the last received chunk, whatever
+	// TokenId secured it (OPC 10000-6 §6.7.2.4: the SequenceNumber "does not
+	// reset when a new TokenId is issued"), so one counter spans token renewals
+	// and chunk types alike. recvSequenceSeeded reports whether a first chunk
+	// has seeded recvSequence; 0 is a valid SequenceNumber, so it cannot mark
+	// the counter unseeded. Only the dispatcher goroutine reads and writes them.
+	recvSequence       uint32
+	recvSequenceSeeded bool
 
 	// openingInstance is a temporary var that allows the dispatcher know how to handle a open channel request
 	// note: we only allow a single "open" request in flight at any point in time. The mutex is held for the entire
@@ -228,7 +278,7 @@ func NewServerSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, errCh ch
 
 	s.openingInstance = newChannelInstance(s)
 	s.openingInstance.secureChannelID = secureChannelID
-	s.openingInstance.sequenceNumber = sequenceNumber
+	s.sendSequenceNumber = sequenceNumber
 	s.openingInstance.securityTokenID = securityTokenID
 
 	return s, nil
@@ -272,6 +322,7 @@ func newSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, kind channelKi
 		disconnected: make(chan struct{}),
 		instances:    make(map[uint32][]*channelInstance),
 		chunks:       make(map[uint32][]*MessageChunk),
+		chunkBytes:   make(map[uint32]uint64),
 		handlers:     make(map[uint32]chan *MessageBody),
 	}
 
@@ -391,7 +442,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			switch hdr.ChunkType {
 			case 'A':
-				delete(s.chunks, reqID)
+				s.deleteChunksLocked(reqID)
 				s.chunksMu.Unlock()
 
 				msga := new(MessageAbort)
@@ -404,9 +455,52 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 				return &MessageBody{RequestID: reqID, Err: ua.StatusCode(msga.ErrorCode)}
 
 			case 'C':
+				// A client only receives chunks for requests it sent
+				// (OPC 10000-6 §6.7.2.4); drop the rest.
+				if s.kind == client && !s.hasHandler(reqID) {
+					debug.Printf("uasc %d/%d: dropping chunk for unknown request id", s.c.ID(), reqID)
+					s.chunksMu.Unlock()
+					continue
+				}
+
+				// Copy the chunk's data: it was decoded from a shared receive buffer.
+				chunk.Data = append([]byte(nil), chunk.Data...)
+
+				// Create the per-channel state on first use: a zero-value
+				// SecureChannel has nil maps, and writing to a nil map panics.
+				if s.chunks == nil {
+					s.chunks = make(map[uint32][]*MessageChunk)
+				}
+				if s.chunkBytes == nil {
+					s.chunkBytes = make(map[uint32]uint64)
+				}
+
+				// A message's buffered chunks are capped at its negotiated
+				// MaxMessageSize of body bytes (OPC 10000-6 §7.1.2.4);
+				// see maxMessageSize.
+				msgBytes := s.chunkBytes[reqID] + uint64(len(chunk.Data))
+				if msgBytes > uint64(s.maxMessageSize()) {
+					s.deleteChunksLocked(reqID)
+					s.chunksMu.Unlock()
+					msg.Err = errors.Errorf("too many chunk bytes for request id %d: %d > %d", reqID, msgBytes, s.maxMessageSize())
+					return msg
+				}
+
+				// A conforming peer has one unfinished message at a time
+				// (§6.7.3, see maxUnfinishedMessages); refuse request ids
+				// beyond the cap instead of buffering them.
+				if _, ok := s.chunks[reqID]; !ok && len(s.chunks) >= maxUnfinishedMessages {
+					n := len(s.chunks) + 1
+					s.clearChunksLocked()
+					s.chunksMu.Unlock()
+					msg.Err = errors.Errorf("too many unfinished messages: %d > %d", n, maxUnfinishedMessages)
+					return msg
+				}
+
 				s.chunks[reqID] = append(s.chunks[reqID], chunk)
+				s.chunkBytes[reqID] = msgBytes
 				if n := len(s.chunks[reqID]); uint32(n) > s.c.MaxChunkCount() {
-					delete(s.chunks, reqID)
+					s.deleteChunksLocked(reqID)
 					s.chunksMu.Unlock()
 					msg.Err = errors.Errorf("too many chunks: %d > %d", n, s.c.MaxChunkCount())
 					return msg
@@ -417,7 +511,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			// merge chunks
 			all := append(s.chunks[reqID], chunk)
-			delete(s.chunks, reqID)
+			s.deleteChunksLocked(reqID)
 
 			s.chunksMu.Unlock()
 
@@ -427,8 +521,8 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 				return msg
 			}
 
-			if uint32(len(b)) > s.c.MaxMessageSize() {
-				msg.Err = errors.Errorf("message too large: %d > %d", uint32(len(b)), s.c.MaxMessageSize())
+			if uint32(len(b)) > s.maxMessageSize() {
+				msg.Err = errors.Errorf("message too large: %d > %d", uint32(len(b)), s.maxMessageSize())
 				return msg
 			}
 
@@ -477,10 +571,44 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 	}
 }
 
+// deleteChunksLocked discards the chunks buffered for reqID and releases
+// the bytes they hold. The caller must hold chunksMu.
+func (s *SecureChannel) deleteChunksLocked(reqID uint32) {
+	delete(s.chunks, reqID)
+	delete(s.chunkBytes, reqID)
+}
+
+// clearChunksLocked discards every buffered chunk of every unfinished
+// message. The caller must hold chunksMu.
+func (s *SecureChannel) clearChunksLocked() {
+	s.chunks = make(map[uint32][]*MessageChunk)
+	s.chunkBytes = make(map[uint32]uint64)
+}
+
+// maxMessageSize is the byte limit for a single message: the MaxMessageSize
+// the connection negotiated, or the uacp default when the peer set none.
+// MaxMessageSize is a UInt32 (OPC 10000-6 §7.1.2.4 Table 75), so every
+// comparison against it happens in uint32/uint64, never int, which
+// overflows to a negative number on 32-bit platforms for 2^31 and above.
+func (s *SecureChannel) maxMessageSize() uint32 {
+	if n := s.c.MaxMessageSize(); n > 0 {
+		return n
+	}
+	return uacp.DefaultMaxMessageSize
+}
+
+// hasHandler reports whether a response handler is registered for reqID,
+// i.e. whether the client has a request with that id in flight.
+func (s *SecureChannel) hasHandler(reqID uint32) bool {
+	s.handlersMu.Lock()
+	defer s.handlersMu.Unlock()
+	return s.handlers[reqID] != nil
+}
+
 func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	// read a full message from the underlying conn.
 	b, err := s.c.Receive()
-	if err == io.EOF || len(b) == 0 {
+	if err == io.EOF || (err == nil && len(b) == 0) {
 		return nil, io.EOF
 	}
 	// do not wrap this error since it hides conn error
@@ -493,6 +621,12 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	}
 
 	const hdrlen = 12 // TODO: move to pkg level const
+	if len(b) < hdrlen {
+		// uacp only guarantees its eight byte transport header, so a
+		// chunk shorter than hdrlen has no secure conversation header
+		// (OPC 10000-6 §6.7.2) and cannot be decoded.
+		return nil, ua.StatusBadDecodingError
+	}
 	h := new(Header)
 	if _, err := h.Decode(b[:hdrlen]); err != nil {
 		return nil, errors.Errorf("sechan: decode header failed: %s", err)
@@ -566,6 +700,12 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	}
 	m.Data = m.Data[n:]
 
+	// OPC 10000-6 §6.7.7: "After the security validation is complete the
+	// receiver shall verify the RequestId and the SequenceNumber."
+	if err := s.verifyReceivedSequenceNumber(m.SecureChannelID, m.SequenceHeader.SequenceNumber); err != nil {
+		return nil, err
+	}
+
 	return m, nil
 }
 
@@ -594,6 +734,74 @@ func (s *SecureChannel) verifyAndDecrypt(m *MessageChunk, b []byte, instance *ch
 	}
 
 	return nil, err
+}
+
+// verifyReceivedSequenceNumber checks the SequenceNumber of a received chunk
+// against the previous chunk's, whatever TokenIds secured them: OPC 10000-6
+// §6.7.2.4: "A SequenceNumber shall not be reused for any TokenId. The
+// SecurityToken lifetime shall be short enough to ensure that this never
+// happens; however, if it does the receiver shall treat it as a transport error
+// and force a reconnect. The SequenceNumber does not reset when a new TokenId
+// is issued and it shall be incremented by exactly one for each MessageChunk
+// sent." The first chunk received seeds the counter with whatever number it
+// carries (a sender may have started counting before this channel
+// connected); every later chunk must carry the last number's successor:
+// the previous number plus one, or, once the previous number has passed
+// sequenceNumberWrapAfter, any number below sequenceNumberWrapFloor — the
+// wrap §6.7.2.4 allows (see sequenceNumberSucceeds).
+//
+// A violation is reported as an error that wraps Bad_SecurityChecksFailed
+// (so errors.Is still matches the bare status) and names the violation,
+// Bad_SequenceNumberInvalid, together with the received number and the
+// expected one (OPC 10000-6 §6.7.7: "If these checks fail a
+// Bad_SecurityChecksFailed error is reported. ... If the SequenceNumber is
+// not valid, the receiver shall log a Bad_SequenceNumberInvalid error.").
+// It is a channel error, so the dispatcher passes it to the client's monitor,
+// which closes the channel and reconnects: the "force a reconnect" of
+// §6.7.2.4.
+func (s *SecureChannel) verifyReceivedSequenceNumber(secureChannelID, seq uint32) error {
+	if !s.recvSequenceSeeded {
+		s.recvSequence = seq
+		s.recvSequenceSeeded = true
+		return nil
+	}
+
+	if !sequenceNumberSucceeds(s.recvSequence, seq) {
+		if s.recvSequence == math.MaxUint32 {
+			// The counter has run past the wrap threshold, so every
+			// number below sequenceNumberWrapFloor is a valid
+			// successor and the previous number has no successor of
+			// its own left (see sequenceNumberSucceeds).
+			return errors.Errorf(
+				"sechan: Bad_SequenceNumberInvalid: SecureChannelID=%d: got SequenceNumber %d, want any number below %d: %w",
+				secureChannelID, seq, sequenceNumberWrapFloor, ua.StatusBadSecurityChecksFailed,
+			)
+		}
+		if s.recvSequence > sequenceNumberWrapAfter {
+			return errors.Errorf(
+				"sechan: Bad_SequenceNumberInvalid: SecureChannelID=%d: got SequenceNumber %d, want %d or any number below %d: %w",
+				secureChannelID, seq, s.recvSequence+1, sequenceNumberWrapFloor, ua.StatusBadSecurityChecksFailed,
+			)
+		}
+		return errors.Errorf(
+			"sechan: Bad_SequenceNumberInvalid: SecureChannelID=%d: got SequenceNumber %d, want %d: %w",
+			secureChannelID, seq, s.recvSequence+1, ua.StatusBadSecurityChecksFailed,
+		)
+	}
+	s.recvSequence = seq
+	return nil
+}
+
+// sequenceNumberSucceeds reports whether seq is a valid successor of prev:
+// the previous number plus one, or, once prev has passed
+// sequenceNumberWrapAfter, any number below sequenceNumberWrapFloor — the
+// wrap OPC 10000-6 §6.7.2.4 allows, which also covers a peer that counts to
+// MaxUint32 and restarts at 0.
+func sequenceNumberSucceeds(prev, seq uint32) bool {
+	if prev < math.MaxUint32 && seq == prev+1 {
+		return true
+	}
+	return prev > sequenceNumberWrapAfter && seq < sequenceNumberWrapFloor
 }
 
 func (s *SecureChannel) getInstancesBySecureChannelID(id uint32) []*channelInstance {
@@ -667,14 +875,12 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 
 	s.openingInstance = newChannelInstance(s)
 	// s.openingInstance.secureChannelID = s.secureChannelID
-	// s.openingInstance.sequenceNumber = s.sequenceNumber
 	// s.openingInstance.securityTokenID = s.securityTokenID
 
 	if requestType == ua.SecurityTokenRequestTypeRenew {
-		// TODO: lock? sequenceNumber++?
-		// this seems racy. if another request goes out while the other open request is in flight then won't an error
-		// be raised on the server? can the sequenceNumber be as "global" as the request ID?
-		s.openingInstance.sequenceNumber = instance.sequenceNumber
+		// The SequenceNumber does not reset for a new TokenId (OPC 10000-6
+		// §6.7.2.4); both instances keep drawing from the channel's counter
+		// so there is nothing to hand over here.
 		s.openingInstance.secureChannelID = instance.secureChannelID
 	}
 
@@ -949,20 +1155,25 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	s.instancesMu.Lock()
 	defer s.instancesMu.Unlock()
 
-	oldInstances := s.instances[instance.securityTokenID]
+	// Instances are keyed by the secure channel id, the same key the
+	// chunk dispatch uses to look them up: a token is valid for its
+	// channel until it expires (OPC 10000-4 §5.5.2, OPC 10000-6 §6.7.2.4),
+	// so expiring one must remove it from the bucket its chunks are
+	// found under. Only the expiring instance itself is dropped, compared
+	// by identity rather than by token id: a renewal must issue a new
+	// token (OPC 10000-4 §5.5.2, OPC 10000-6 §6.7.2.3), but a server that
+	// reuses the TokenId, as gopcua's own server does, would otherwise
+	// lose the renewed token together with the expired one.
+	oldInstances := s.instances[instance.secureChannelID]
 
-	s.instances[instance.securityTokenID] = []*channelInstance{}
+	s.instances[instance.secureChannelID] = []*channelInstance{}
 
 	for _, oldInstance := range oldInstances {
-		if oldInstance.secureChannelID != instance.secureChannelID {
-			// something has gone horribly wrong!
-			debug.Printf("uasc %d: secureChannelID mismatch during scheduleExpiration!", s.c.ID())
-		}
-		if oldInstance.securityTokenID == instance.securityTokenID {
+		if oldInstance == instance {
 			continue
 		}
-		s.instances[instance.securityTokenID] = append(
-			s.instances[instance.securityTokenID],
+		s.instances[instance.secureChannelID] = append(
+			s.instances[instance.secureChannelID],
 			oldInstance,
 		)
 	}
@@ -1063,6 +1274,12 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	instance.Lock()
 	defer instance.Unlock()
 
+	// Hold the channel's send lock from drawing the message's first
+	// SequenceNumber until its last chunk is on the wire, so chunks reach
+	// the connection in the order their numbers were assigned (see sendMu).
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
 		return nil, err
@@ -1114,7 +1331,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		}
 		s.c.SetWriteDeadline(time.Time{})
 
-		atomic.AddUint64(&instance.bytesSent, uint64(n))
+		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
 
 		debug.Printf("uasc %d/%d: send %T with %d bytes", s.c.ID(), reqID, req, len(chunk))
@@ -1173,7 +1390,7 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 		}
 
 		bytesSent += n
-		atomic.AddUint64(&instance.bytesSent, uint64(n))
+		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
 	}
 
@@ -1204,6 +1421,12 @@ func (s *SecureChannel) SendMsgWithContext(ctx context.Context, instance *channe
 	instance.Lock()
 	defer instance.Unlock()
 
+	// Hold the channel's send lock from drawing the message's first
+	// SequenceNumber until its last chunk is on the wire, so chunks reach
+	// the connection in the order their numbers were assigned (see sendMu).
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
 	m := instance.newMessage(resp, typeID, reqID)
 	if _, err := s.writeMessageChunks(ctx, instance, reqID, m, resp); err != nil {
 		return err
@@ -1228,6 +1451,12 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 	instance.Lock()
 	defer instance.Unlock()
 
+	// Hold the channel's send lock from drawing the message's first
+	// SequenceNumber until its last chunk is on the wire, so chunks reach
+	// the connection in the order their numbers were assigned (see sendMu).
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
 	m := instance.newMessage(resp, typeID, reqID)
 	if _, err := s.writeMessageChunks(ctx, instance, reqID, m, resp); err != nil {
 		return err
@@ -1246,6 +1475,18 @@ func (s *SecureChannel) nextRequestID() uint32 {
 	}
 
 	return s.requestID
+}
+
+// nextSequenceNumber returns the next number to put in a chunk's
+// SequenceHeader. The caller must hold sendMu so that the numbers of a
+// message cannot overtake the chunks of an earlier one on the wire.
+func (s *SecureChannel) nextSequenceNumber() uint32 {
+	s.sendSequenceNumber++
+	if s.sendSequenceNumber > maxSequenceNumber {
+		s.sendSequenceNumber = 1
+	}
+
+	return s.sendSequenceNumber
 }
 
 // Close closes an existing secure channel
@@ -1288,6 +1529,9 @@ func (s *SecureChannel) timeNow() time.Time {
 	return time.Now()
 }
 
+// mergeChunks concatenates the bodies of a message's chunks. Chunks reach it
+// only after readChunk has verified their SequenceNumbers (OPC 10000-6
+// §6.7.2.4), so no chunk of a message can repeat another's number.
 func mergeChunks(chunks []*MessageChunk) ([]byte, error) {
 	if len(chunks) == 0 {
 		return nil, nil
@@ -1297,12 +1541,7 @@ func mergeChunks(chunks []*MessageChunk) ([]byte, error) {
 	}
 
 	var b []byte
-	var seqnr uint32
 	for _, c := range chunks {
-		if c.SequenceHeader.SequenceNumber == seqnr {
-			continue // duplicate chunk
-		}
-		seqnr = c.SequenceHeader.SequenceNumber
 		b = append(b, c.Data...)
 	}
 	return b, nil

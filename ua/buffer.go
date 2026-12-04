@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"reflect"
 	"time"
 
 	"github.com/gopcua/opcua/errors"
@@ -19,14 +20,32 @@ const (
 	f64qnan = 0xfff8000000000000
 )
 
+// The range OPC 10000-6 §5.2.2.5 defines for a date/time: 1601-01-01 to
+// 9999-12-31T23:59:59Z, the latter as a tick count in 100 nanosecond
+// intervals since 1601-01-01.
+const maxDateTimeTicks = int64(2650467743990000000)
+
+var (
+	minDateTime = time.Date(1601, time.January, 1, 0, 0, 0, 0, time.UTC)
+	maxDateTime = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+)
+
 type Buffer struct {
 	buf []byte
 	pos int
 	err error
+	// depth is the number of values the buffer is nested in, see ReadStruct.
+	depth int
 }
 
 func NewBuffer(b []byte) *Buffer {
 	return &Buffer{buf: b}
+}
+
+// newBuffer returns a Buffer for a value nested depth levels deep, which
+// keeps the nesting level of the decode it is part of.
+func newBuffer(b []byte, depth int) *Buffer {
+	return &Buffer{buf: b, depth: depth}
 }
 
 func (b *Buffer) Error() error {
@@ -159,17 +178,41 @@ func (b *Buffer) ReadBytes() []byte {
 	return d
 }
 
+// maxDecodeNesting is the number of nesting levels a decoder accepts.
+// OPC 10000-6 §5.1.8 requires decoders to support at least 100 nesting
+// levels and to report an error above what they support.
+const maxDecodeNesting = 100
+
+// nestedDecoder is implemented by the built-in types that hold other values
+// and therefore nest: a Variant can hold a Variant, and a DataValue, a
+// DiagnosticInfo and the body of an ExtensionObject nest the same way.
+type nestedDecoder interface {
+	// decode reads the value from b, which sits depth nesting levels deep
+	// in the value that holds it.
+	decode(b []byte, depth int) (int, error)
+}
+
 func (b *Buffer) ReadStruct(r interface{}) {
 	if b.err != nil {
+		return
+	}
+	// every value read here sits inside the value b decodes, one nesting
+	// level deeper.
+	depth := b.depth + 1
+	if depth > maxDecodeNesting {
+		b.err = StatusBadEncodingLimitsExceeded
 		return
 	}
 	var n int
 	var err error
 	switch x := r.(type) {
+	case nestedDecoder:
+		n, err = x.decode(b.buf[b.pos:], depth)
 	case BinaryDecoder:
 		n, err = x.Decode(b.buf[b.pos:])
 	default:
-		n, err = Decode(b.buf[b.pos:], r)
+		val := reflect.ValueOf(r)
+		n, err = decode(b.buf[b.pos:], val, val.Type().String(), depth)
 	}
 	if err != nil {
 		b.err = err
@@ -183,15 +226,26 @@ func (b *Buffer) ReadTime() time.Time {
 	if b.err != nil {
 		return time.Time{}
 	}
-	ts := binary.LittleEndian.Uint64(d)
-	if ts == 0 {
+	// the field is a signed Int64 (OPC 10000-6 §5.2.2.5), so read it as one
+	// and saturate tick counts outside the range encoding clamps to.
+	ts := int64(binary.LittleEndian.Uint64(d))
+	switch {
+	case ts <= 0:
+		// a value at or below 0 decodes as time.Time{}, the value tick 0
+		// decodes to - gopcua's null DateTime (see the IsZero callers).
 		return time.Time{}
+	case ts > maxDateTimeTicks:
+		// the clause decodes only the maximum Int64, and values the platform
+		// cannot represent, as "the latest time that can be represented on
+		// the platform". Go can represent later times; gopcua deliberately
+		// stops at 9999-12-31T23:59:59Z so decode mirrors the encode clamp.
+		return maxDateTime
 	}
 	// decode time in "100 nanosecond intervals since January 1, 1601" manner.
 	// A full-range tick count exceeds int64 nanoseconds, so the conversion
 	// goes through seconds and a sub-second remainder.
 	sec, rem := ts/1e7, ts%1e7
-	return time.Unix(int64(sec)-11644473600, int64(rem)*100).UTC()
+	return time.Unix(sec-11644473600, rem*100).UTC()
 }
 
 func (b *Buffer) ReadN(n int) []byte {
@@ -199,7 +253,11 @@ func (b *Buffer) ReadN(n int) []byte {
 		return nil
 	}
 	d := b.buf[b.pos:]
-	if n > len(d) {
+	// n can be negative when a wire value carries a length of 0x80000000
+	// or more and int is 32 bits wide, e.g. in ReadBytes and
+	// ExtensionObject.Decode. No bytes can satisfy such a length, so fail
+	// like an over-long positive length instead of slicing out of range.
+	if n < 0 || n > len(d) {
 		b.err = io.ErrUnexpectedEOF
 		return nil
 	}
@@ -314,10 +372,20 @@ func (b *Buffer) WriteStruct(w interface{}) {
 func (b *Buffer) WriteTime(v time.Time) {
 	d := make([]byte, 8)
 	if !v.IsZero() {
-		// encode time in "100 nanosecond intervals since January 1, 1601"
+		// encode time in "100 nanosecond intervals since January 1, 1601",
+		// clamped to the range OPC 10000-6 §5.2.2.5 defines: a time at or
+		// before 1601-01-01 encodes as 0 and a time at or after
+		// 9999-12-31T23:59:59Z as the maximum Int64.
 		t := v.UTC()
-		ts := uint64(t.Unix())*1e7 + uint64(t.Nanosecond())/100 + 116444736000000000
-		binary.LittleEndian.PutUint64(d, ts)
+		switch {
+		case !t.After(minDateTime):
+			// d stays zero
+		case !t.Before(maxDateTime):
+			binary.LittleEndian.PutUint64(d, math.MaxInt64)
+		default:
+			ts := t.Unix()*1e7 + int64(t.Nanosecond())/100 + 116444736000000000
+			binary.LittleEndian.PutUint64(d, uint64(ts))
+		}
 	}
 	b.Write(d)
 }
