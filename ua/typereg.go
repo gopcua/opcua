@@ -54,6 +54,14 @@ func (r *TypeRegistry) New(id *NodeID) interface{} {
 	return reflect.New(typ.Elem()).Interface()
 }
 
+// has reports whether a type is registered under id.
+func (r *TypeRegistry) has(id *NodeID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.types[id.String()]
+	return ok
+}
+
 // Lookup returns the id of the type of v or nil if
 // the type is not registered.
 //
