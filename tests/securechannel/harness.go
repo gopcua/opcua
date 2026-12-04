@@ -13,8 +13,8 @@
 // the client's MSG requests with the response bodies the row's script
 // picks, stamped with the sequence numbers the row picked and with
 // the security token the row picked - the token the connection
-// currently holds, until a row's script chooses another. Rows 1, 2
-// and 4 run under SecurityPolicy None, so every chunk is in the clear
+// currently holds, until a row's script chooses another. Rows 1, 2,
+// 4 and 5 run under SecurityPolicy None, so every chunk is in the clear
 // and the None codec below encodes and decodes them; the expired-token
 // row runs under Basic256Sha256/Sign, and the codec for that policy -
 // the asymmetric and symmetric signing - lives with that row, because
@@ -216,6 +216,14 @@ type peerScript struct {
 	// well-behaved sender that increments its counter by exactly one
 	// per chunk.
 	msgSeqs []uint32
+
+	// answerOPNWith, when non-zero, is the StatusCode of the UACP Error
+	// message the peer answers every OpenSecureChannelRequest with
+	// instead of a token (OPC 10000-6 §7.1.2.5, a Table 79 code), after
+	// which it closes the transport, the way §7.1.5 says a server that
+	// sent an Error Message does: "the Server shall send an Error Message
+	// to the Client and closes the TransportConnection gracefully."
+	answerOPNWith uint32
 
 	// codec is the security policy the peer speaks; nil means
 	// SecurityPolicy None.
@@ -424,6 +432,21 @@ func (p *scriptedPeer) serveConn(connID int, c net.Conn) {
 				return
 			}
 			p.noteOPN(connID, opn.RequestType)
+			if p.script.answerOPNWith != 0 {
+				// The refused OPN: an Error message carries the status, not
+				// a chunk with a request id, and the transport closes behind
+				// it (§7.1.5).
+				if err := uc.Send("ERRF", &uacp.Error{ErrorCode: p.script.answerOPNWith}); err != nil {
+					p.noteClose(connID)
+					p.noteFixture(fmt.Errorf("send the ERR answer: %w", err))
+					return
+				}
+				// The peer's own deliberate close is not a close record:
+				// those are ends of reads and writes the peer could not
+				// complete, and no row reads this one.
+				_ = uc.Close()
+				return
+			}
 			token = p.script.renew
 			if opn.RequestType == ua.SecurityTokenRequestTypeIssue {
 				token = p.script.issue
