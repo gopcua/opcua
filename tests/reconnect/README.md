@@ -71,9 +71,12 @@ that main.
 | `republish_after_reconnect_test.go` | the client never asked for the notification it missed |
 | `republish_asks_for_each_missed_number_test.go` | the client never asked for what it missed, so there was no loop to walk |
 
-One row carries a constant today.
+Two rows carry a constant today.
 `no_acknowledgements_when_nothing_is_available_test.go` is the one 907
-did not fix. `data_resumes_after_late_bad_no_subscription_test.go`,
+did not fix. `data_resumes_after_publish_service_fault_test.go` is the
+other: a Publish answered with a ServiceFault whose status does not mean
+the channel or session is gone parks the publish loop.
+`data_resumes_after_late_bad_no_subscription_test.go`,
 written after 907, passes and carries no constant:
 https://github.com/gopcua/opcua/pull/957 closed it by making the publish
 loop pause itself after a failed Publish only when no pause or resume

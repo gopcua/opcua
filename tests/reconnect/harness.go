@@ -132,6 +132,9 @@ type recorder struct {
 	// the server was holding, so publishStep hands fresh data out again:
 	// the stream the HeldPublishOnCommand run stops is the one it restarts.
 	heldAnswered bool
+	// faultsSent is how many of answerHeldPublish's ServiceFaults went onto
+	// the connection without a write error.
+	faultsSent int
 	// dropStarted is set just before the connection is closed, so a client
 	// that redials the instant it sees the reset is already refused.
 	dropStarted bool
@@ -437,6 +440,12 @@ func (o *recorder) recordHeldAnswered() {
 
 // recordItemsMonitored is the CreateMonitoredItems arm's one mutation, and
 // the only thing that turns the fixture's keep-alives back into data.
+func (o *recorder) recordFaultSent() {
+	o.mu.Lock()
+	o.faultsSent++
+	o.mu.Unlock()
+}
+
 func (o *recorder) recordItemsMonitored() {
 	o.mu.Lock()
 	o.anyMonitored = true
@@ -685,6 +694,7 @@ func (s *server) snapshot(out *runRecord) {
 	out.SeqAtRecreate = o.seqAtRecreate
 	out.RecreateAfter = o.recreateAfter
 	out.ActivationFaulted = o.activationFaulted
+	out.FaultsSent = o.faultsSent
 	out.Answerable = s.answerableSeqsLocked()
 	out.Offered = s.availableLocked()
 }
@@ -768,6 +778,10 @@ type runRecord struct {
 	// ActivationFaulted is the fixture's own check on itself, and is empty
 	// when it holds; see recorder.activationFaulted for what it guards.
 	ActivationFaulted string
+	// FaultsSent is how many ServiceFaults answerHeldPublish wrote onto the
+	// connection without an error, so a row keyed on what the client did
+	// after the fault can tell it was sent.
+	FaultsSent int
 }
 
 // setupFailed reports why the run never reached the point the test is about,
@@ -944,6 +958,51 @@ func afterDrop(run runRecord) []requestRecord {
 	return out
 }
 
+// publishesAfterFault counts the Publish requests the client sent after the
+// HeldPublishOnCommand run's fault was commanded. faulted is frozen at that
+// moment, so everything in post past its request log is the client's own
+// doing after the fault reached it.
+func publishesAfterFault(faulted, post runRecord) int {
+	n := 0
+	for _, r := range post.Requests[len(faulted.Requests):] {
+		if r.Service == "PublishRequest" {
+			n++
+		}
+	}
+	return n
+}
+
+// freshDeliveriesAfterFault is the sequence numbers the application's own
+// callback received that the server created after the HeldPublishOnCommand
+// run's fault was commanded. The server creates none between the frozen
+// faulted record and the fault - the one Publish gopcua keeps outstanding is
+// the held one - and after the fault it creates them only in answer to a
+// Publish, so a delivery above faulted's LastSeq is data the client earned
+// by publishing again.
+func freshDeliveriesAfterFault(faulted, post runRecord) []uint32 {
+	var out []uint32
+	for _, d := range post.Deliveries {
+		if d.Seq > faulted.LastSeq {
+			out = append(out, d.Seq)
+		}
+	}
+	return out
+}
+
+// waitOn polls ok until it holds and returns "" then, or the reason when the
+// deadline passes first.
+func waitOn(reason string, ok func() bool) string {
+	deadline := time.After(10 * time.Second)
+	for !ok() {
+		select {
+		case <-deadline:
+			return reason
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
 // server is the scripted fixture the client under test talks to.
 type server struct {
 	rec      *recorder
@@ -1001,7 +1060,7 @@ func (s *server) drop() {
 // HeldPublishOnCommand: the send onto the connection it arrived on and its
 // request handle, which the ServiceFault that answers it has to carry.
 type heldPublish struct {
-	send   func(ua.Response)
+	send   func(ua.Response) error
 	handle uint32
 }
 
@@ -1015,7 +1074,7 @@ type heldPublish struct {
 // before the command fired but that reaches this capture after it gets the
 // fault then and there, because nothing would ever answer a hold taken
 // once the command has gone out.
-func (s *server) captureHeldPublish(send func(ua.Response), handle uint32) {
+func (s *server) captureHeldPublish(send func(ua.Response) error, handle uint32) {
 	s.heldMu.Lock()
 	defer s.heldMu.Unlock()
 	if s.heldFired {
@@ -1045,7 +1104,11 @@ func (s *server) answerHeldPublish(status ua.StatusCode) bool {
 	s.firedStatus = status
 	s.rec.recordHeldAnswered()
 	for _, hp := range held {
-		go hp.send(newServiceFault(hp.handle, status))
+		go func() {
+			if hp.send(newServiceFault(hp.handle, status)) == nil {
+				s.rec.recordFaultSent()
+			}
+		}()
 	}
 	return true
 }
@@ -1119,10 +1182,10 @@ func (s *server) serve(ctx context.Context, connID int, c *uacp.Conn) {
 	// responses below go out from goroutines of their own, and one writer is
 	// the only thing keeping two of them from interleaving on the channel.
 	sendMu := sync.Mutex{}
-	send := func(reqID uint32, resp ua.Response) {
+	send := func(reqID uint32, resp ua.Response) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		_ = sc.SendResponseWithContext(ctx, reqID, resp)
+		return sc.SendResponseWithContext(ctx, reqID, resp)
 	}
 
 	for {
@@ -1143,7 +1206,7 @@ func (s *server) serve(ctx context.Context, connID int, c *uacp.Conn) {
 			// the test answers later with answerHeldPublish, so keep what
 			// answering each of them needs.
 			if _, isPublish := req.(*ua.PublishRequest); isPublish && s.opts.HeldPublishOnCommand {
-				s.captureHeldPublish(func(r ua.Response) { send(msg.RequestID, r) }, req.Header().RequestHandle)
+				s.captureHeldPublish(func(r ua.Response) error { return send(msg.RequestID, r) }, req.Header().RequestHandle)
 			}
 			continue
 		}
