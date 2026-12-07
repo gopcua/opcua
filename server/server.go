@@ -298,10 +298,9 @@ const handshakeTimeout = 10 * time.Second
 
 // acceptAndRegister accepts connections until the listener is closed.
 //
-// Each handshake runs in its own goroutine. Run inline, one client that
-// connected and never sent Hello stopped every later client from connecting,
-// and one failed handshake (a client reset before its Hello arrived surfaces as
-// a *net.OpError) was taken for a closed socket and ended the loop for good.
+// Each handshake runs in its own goroutine, so a client that never sends
+// Hello cannot hold up other clients, and a failed handshake ends only its
+// own connection.
 func (s *Server) acceptAndRegister(ctx context.Context, l *uacp.Listener) {
 	var backoff time.Duration
 	for ctx.Err() == nil {
