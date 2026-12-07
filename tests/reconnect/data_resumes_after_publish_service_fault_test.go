@@ -73,9 +73,8 @@ const publishFaultBound = 3 * time.Second
 var publishFaultStatus = ua.StatusBadResourceUnavailable
 
 func TestDataResumesAfterPublishServiceFault(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged in
-	// place of a failure. ../README.md says when to delete it.
-	const knownBug = "a Publish answered with a ServiceFault that does not mean the channel or session is gone pauses the publish loop, and only a reconnect or a new Subscribe resumes it, so the client stays Connected and never publishes again"
+	// gopcua passes this since its publish loop waits and publishes again
+	// after a Publish fails with a status code.
 
 	faulted, post := runPublishServiceFaultScenario()
 
@@ -91,19 +90,6 @@ func TestDataResumesAfterPublishServiceFault(t *testing.T) {
 	published := publishesAfterFault(faulted, post)
 
 	switch {
-	case len(fresh) == 0 && published == 0 && knownBug != "":
-		t.Logf("known bug: %s (the client sent %d Publish after the held one was faulted with "+
-			"%s, and no notification created after the fault reached the application within %s)",
-			knownBug, published, publishFaultStatus, publishFaultBound)
-	case len(fresh) == 0 && knownBug != "":
-		t.Errorf("the client sent %d Publish after the held one was faulted with %s, but no "+
-			"notification created after the fault reached the application within %s; the "+
-			"knownBug constant does not describe this", published, publishFaultStatus, publishFaultBound)
-	case len(fresh) > 0 && knownBug != "":
-		t.Errorf("this now passes (notifications %v, created after the held Publish was faulted "+
-			"with %s, reached the application) - delete the knownBug constant, every arm that "+
-			"reads it, and anything only those arms used, in the commit that fixed it",
-			fresh, publishFaultStatus)
 	case len(fresh) > 0:
 		t.Logf("notifications %v, created after the held Publish was faulted with %s, reached the "+
 			"application's own callback (the client sent %d Publish after the fault)",

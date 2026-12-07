@@ -475,6 +475,22 @@ func (c *Client) monitorSubscriptions(ctx context.Context) {
 	}
 }
 
+const publishFaultDelay = time.Second
+
+// waitAfterPublishFault retries after a status error, since a paused loop resumes only on a reconnect or Subscribe.
+func waitAfterPublishFault(ctx context.Context, err error) error {
+	var code ua.StatusCode
+	if !errors.As(err, &code) {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(publishFaultDelay):
+		return nil
+	}
+}
+
 // publish sends a publish request and handles the response.
 func (c *Client) publish(ctx context.Context) error {
 	dlog := debug.NewPrefixLogger("publish: ")
@@ -513,11 +529,7 @@ func (c *Client) publish(ctx context.Context) error {
 		// todo(fs): we have sent too many publish requests
 		// todo(fs): we need to slow down
 		dlog.Printf("error: sleeping for one second: %s", err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
+		return waitAfterPublishFault(ctx, err)
 
 	case err == ua.StatusBadTimeout:
 		// ignore and continue the loop
@@ -530,7 +542,6 @@ func (c *Client) publish(ctx context.Context) error {
 		return err
 
 	case err != nil && res != nil:
-		// irrecoverable error
 		// todo(fs): do we need to stop and forget the subscription?
 		if res.SubscriptionID == 0 {
 			c.notifyAllSubscriptionsOfError(ctx, err)
@@ -538,11 +549,11 @@ func (c *Client) publish(ctx context.Context) error {
 			c.notifySubscriptionOfError(ctx, res.SubscriptionID, err)
 		}
 		dlog.Printf("error: %s", err)
-		return err
+		return waitAfterPublishFault(ctx, err)
 
 	case err != nil:
-		dlog.Printf("error: unexpected error. Do we need to stop the publish loop?: %s", err)
-		return err
+		dlog.Printf("error: unexpected error: %s", err)
+		return waitAfterPublishFault(ctx, err)
 
 	default:
 		c.subMux.Lock()
