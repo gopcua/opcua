@@ -2,11 +2,126 @@ package opcua
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gopcua/opcua/ua"
 	"github.com/stretchr/testify/require"
 )
+
+// revisingClient answers the n-th CreateSubscription or ModifySubscription
+// request (counting from 2) with subscription ID n and revises the
+// subscription to revisedFor(n), so a read that mixes two responses shows up
+// as values that fit no single n.
+func revisingClient() *stubClient {
+	var next atomic.Uint32
+	next.Store(1)
+	return &stubClient{send: func(req ua.Request, h func(ua.Response) error) error {
+		n := next.Add(1)
+		switch req.(type) {
+		case *ua.CreateSubscriptionRequest:
+			return h(&ua.CreateSubscriptionResponse{
+				ResponseHeader: &ua.ResponseHeader{}, SubscriptionID: n,
+				RevisedPublishingInterval: float64(n), RevisedLifetimeCount: 3 * n, RevisedMaxKeepAliveCount: 2 * n,
+			})
+		case *ua.ModifySubscriptionRequest:
+			return h(&ua.ModifySubscriptionResponse{
+				ResponseHeader:            &ua.ResponseHeader{},
+				RevisedPublishingInterval: float64(n), RevisedLifetimeCount: 3 * n, RevisedMaxKeepAliveCount: 2 * n,
+			})
+		}
+		return ua.StatusBadServiceUnsupported
+	}}
+}
+
+// revisedFor returns the parameters revisingClient revises to in its n-th
+// response.
+func revisedFor(n uint32) RevisedSubscriptionParameters {
+	return RevisedSubscriptionParameters{
+		PublishingInterval: time.Duration(n) * time.Millisecond,
+		LifetimeCount:      3 * n,
+		MaxKeepAliveCount:  2 * n,
+	}
+}
+
+// reviseConcurrently calls read in a loop while it recreates and modifies sub
+// in turn, as automatic reconnect and a caller would, 1001 times, ending with
+// a recreation. It returns how often read ran.
+func reviseConcurrently(t *testing.T, sub *Subscription, read func()) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done, started := make(chan struct{}), make(chan struct{})
+	var reads atomic.Uint64
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				read()
+				if reads.Add(1) == 1 {
+					close(started)
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	<-started
+	for i := range 1001 {
+		if i%2 == 0 {
+			require.NoError(t, sub.recreate_create(ctx))
+		} else {
+			_, err := sub.ModifySubscription(ctx, SubscriptionParameters{})
+			require.NoError(t, err)
+		}
+	}
+	cancel()
+	<-done
+	return reads.Load()
+}
+
+func newRevisedSubscription(c *stubClient) *Subscription {
+	return &Subscription{
+		SubscriptionID: 1,
+		params:         &SubscriptionParameters{Interval: DefaultSubscriptionInterval},
+		items:          map[uint32]*monitoredItem{},
+		c:              c,
+	}
+}
+
+// TestSubscriptionPublishTimeoutDuringRecreate runs the publish loop's
+// timeout calculation while the subscription is recreated and modified. Run
+// it with -race: the revised values must be written and read under the
+// subscription's lock.
+func TestSubscriptionPublishTimeoutDuringRecreate(t *testing.T) {
+	sub := newRevisedSubscription(revisingClient())
+	reads := reviseConcurrently(t, sub, func() { sub.publishTimeout() })
+	require.Positive(t, reads)
+}
+
+// TestSubscriptionRevisedParametersDuringRecreate reads the revised
+// parameters while the subscription is recreated and modified. Each read must
+// return the values of one server response, and the last read those of the
+// last response.
+func TestSubscriptionRevisedParametersDuringRecreate(t *testing.T) {
+	sub := newRevisedSubscription(revisingClient())
+	var torn atomic.Pointer[RevisedSubscriptionParameters]
+	reads := reviseConcurrently(t, sub, func() {
+		p := sub.RevisedParameters()
+		if p != (RevisedSubscriptionParameters{}) && p != revisedFor(uint32(p.PublishingInterval/time.Millisecond)) {
+			torn.CompareAndSwap(nil, &p)
+		}
+	})
+	require.Positive(t, reads)
+	require.Nil(t, torn.Load(), "a read mixed the values of two responses")
+	require.Equal(t, revisedFor(1002), sub.RevisedParameters(), "after the last recreation")
+
+	_, err := sub.ModifySubscription(context.Background(), SubscriptionParameters{})
+	require.NoError(t, err)
+	require.Equal(t, revisedFor(1003), sub.RevisedParameters(), "after ModifySubscription")
+}
 
 // Running tool: /Users/frank/sdk/go1.17.1/bin/go test -benchmem -run=^$ -bench ^BenchmarkUnmonitorItems$ github.com/gopcua/opcua
 
