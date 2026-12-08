@@ -99,6 +99,14 @@ func (c *Client) recreateSubscription(ctx context.Context, id uint32) error {
 		return ua.StatusBadSubscriptionIDInvalid
 	}
 
+	// A cleanup of monitored items (see deleteUnreportedItems) must not
+	// cross into the replacement, which can get the old numeric ID back.
+	sub.recreateMu.Lock()
+	defer sub.recreateMu.Unlock()
+	sub.paramsMu.Lock()
+	sub.generation++
+	sub.paramsMu.Unlock()
+
 	sub.recreate_delete(ctx)
 
 	// the subscription stays registered under its old id until the replacement
@@ -260,7 +268,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 			// Process the republished notification and advance sequence number
 			if res.NotificationMessage != nil {
-				c.notifySubscription(ctx, sub, res.NotificationMessage)
+				c.notifySubscription(ctx, sub, req.SubscriptionID, res.NotificationMessage)
 				sub.lastSeq = res.NotificationMessage.SequenceNumber
 				sub.nextSeq = sub.lastSeq + 1
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, sub.SubscriptionID)
@@ -340,7 +348,10 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
+// notifySubscription labels each notification with subID, the ID the
+// notifications were published for: a reconnect that recreates sub changes
+// sub's ID concurrently.
+func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, subID uint32, notif *ua.NotificationMessage) {
 	// todo(fs): response.Results contains the status codes of which messages were
 	// todo(fs): were successfully removed from the transmission queue on the server.
 	// todo(fs): The client sent the list of ids in the *previous* PublishRequest.
@@ -350,7 +361,7 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 
 	if notif == nil {
 		sub.notify(ctx, &PublishNotificationData{
-			SubscriptionID: sub.SubscriptionID,
+			SubscriptionID: subID,
 			Error:          errors.Errorf("empty NotificationMessage"),
 		})
 		return
@@ -361,7 +372,7 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 		// Part 4, 7.20 NotificationData parameters
 		if data == nil || data.Value == nil {
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Error:          errors.Errorf("missing NotificationData parameter"),
 			})
 			continue
@@ -375,14 +386,14 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 			*ua.EventNotificationList,
 			*ua.StatusChangeNotification:
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Value:          data.Value,
 			})
 
 		// Error
 		default:
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Error:          errors.Errorf("unknown NotificationData parameter: %T", data.Value),
 			})
 		}
@@ -561,7 +572,7 @@ func (c *Client) publish(ctx context.Context) error {
 		c.handleNotification_NeedsSubMuxLock(sub, res)
 		c.subMux.Unlock()
 
-		c.notifySubscription(ctx, sub, res.NotificationMessage)
+		c.notifySubscription(ctx, sub, res.SubscriptionID, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
 	}
 

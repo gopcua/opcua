@@ -28,6 +28,10 @@ func (c *stubClient) Send(ctx context.Context, req ua.Request, h func(ua.Respons
 	c.mu.Lock()
 	c.requests = append(c.requests, req)
 	c.mu.Unlock()
+	// Like uasc, a request whose context is done is not sent.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return c.send(req, h)
 }
 
