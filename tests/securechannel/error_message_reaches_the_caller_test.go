@@ -45,12 +45,9 @@
 // The row asserts that Dial returns an error carrying Bad_SecurityChecksFailed
 // - the status the server sent, however the error is wrapped - and nothing
 // about the error's form, the same scoring isServiceFault gives a ServiceFault
-// row. The known-bug arm is keyed on a presence a fixed client does not
-// show: Dial returning the end of the stream, io.EOF, which is what an
-// unfixed client returns once the dropped Error is followed by the peer's
-// close. Any other error that does not carry the status is red whether or
-// not the constant stands, so a regression to a timeout or to a different
-// error is not logged as this bug. It declines when the peer's half fails
+// row. Any other error that does not carry the status is red, the end of
+// the stream (io.EOF) included, which is what a client that drops the Error
+// returns once the peer closes. It declines when the peer's half fails
 // or when no OpenSecureChannelRequest reached the peer, because then the
 // refusal was never sent. What it deliberately does not assert: that the
 // client closes the transport, the clause's second half, because the peer
@@ -69,7 +66,6 @@ package securechannel
 import (
 	"context"
 	"errors"
-	"io"
 	"testing"
 
 	"github.com/gopcua/opcua"
@@ -77,10 +73,6 @@ import (
 )
 
 func TestErrorMessageReachesTheCaller(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. README.md says when to delete it.
-	const knownBug = "an Error message the server sends to refuse the channel carries no request id, so the channel drops it and the dialling caller sees the end of the stream instead of the status the server sent"
-
 	peer, teardown, why := startPeer(peerScript{
 		answerOPNWith: uint32(ua.StatusBadSecurityChecksFailed),
 	})
@@ -122,13 +114,8 @@ func TestErrorMessageReachesTheCaller(t *testing.T) {
 	case dialErr == nil:
 		t.Errorf("the server refused the channel with Bad_SecurityChecksFailed " +
 			"and Dial returned no error")
-	case errors.Is(dialErr, ua.StatusBadSecurityChecksFailed) && knownBug != "":
-		t.Errorf("this now passes (Dial returned the status the server sent: %v) - "+
-			"delete the knownBug constant, every arm that reads it, and anything only those arms used, in the commit that fixed it", dialErr)
 	case errors.Is(dialErr, ua.StatusBadSecurityChecksFailed):
 		t.Logf("Dial returned the status the server sent it: %v", dialErr)
-	case errors.Is(dialErr, io.EOF) && knownBug != "":
-		t.Logf("known bug: %s (Dial returned %v)", knownBug, dialErr)
 	default:
 		t.Errorf("the server refused the channel with Bad_SecurityChecksFailed, and "+
 			"Dial returned %v, which does not carry it", dialErr)

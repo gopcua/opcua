@@ -14,23 +14,19 @@
 // (checked 2026-11-27 against
 // https://reference.opcfoundation.org/specs/OPC-10000-4/5.9.2). The
 // conformance unit is the Browse unit of the View Services group; its
-// numeric id is not verified. gopcua does not have the behaviour yet:
-// measured 2026-11-27, suitableRefType's !subtypes filter removes only
-// HasSubtype entries from the candidate list
-// (server/view_service.go:163-167) and then matches against the rest of
-// the closure regardless of the flag, so a reference of any other proper
-// subtype of the requested type is still returned.
-// https://github.com/gopcua/opcua/pull/950 replaces the filter's
-// crashing delete loop with a terminating DeleteFunc over the same
-// entries, which ends the panic but not this, so this row lands now
-// behind a knownBug constant and stays red after that fix.
+// numeric id is not verified. Until
+// https://github.com/gopcua/opcua/pull/950, suitableRefType's !subtypes
+// filter removed only HasSubtype entries from the candidate list and then
+// matched against the rest of the closure regardless of the flag, so a
+// reference of any other proper subtype of the requested type was
+// returned (measured 2026-11-27).
 //
-// Neighbouring rows: none yet. The same obligation on a referenceTypeId
-// whose closure holds HasSubtype - the closure that crashes the server -
-// gets its row with the fix for that crash, because a panic cannot sit on
-// main behind a constant. This row picks HasComponent, whose closure
-// holds no HasSubtype, so the panic cannot reach it and what it scores is
-// the wrong result that survives the fix.
+// Neighbouring rows:
+// browse_include_subtypes_returns_only_the_exact_reference_type_test.go
+// scores the same obligation on a referenceTypeId whose closure holds
+// HasSubtype, the closure that crashed the server before that fix. This
+// row picks HasComponent, whose closure holds no HasSubtype, so it scores
+// the subtype match apart from the crash.
 //
 // The row runs against its own in-tree gopcua server holding one
 // NodeNameSpace, not the harness default, and constructs its own case:
@@ -70,15 +66,6 @@ import (
 )
 
 func TestBrowseIncludeSubtypesFalseExcludesProperSubtypes(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is
-	// logged in place of a failure. ../README.md says when to delete it.
-	const knownBug = "a Browse with includeSubtypes=false still returns " +
-		"references whose type is a proper subtype of the requested " +
-		"ReferenceTypeId: suitableRefType's !subtypes filter removes only " +
-		"the HasSubtype entry from the candidate list and then matches " +
-		"against the rest of the closure regardless of the flag, " +
-		"server/view_service.go:163-167"
-
 	port, why := freePort()
 	if why != "" {
 		t.Fatalf("could not set the test up: %s", why)
@@ -132,22 +119,9 @@ func TestBrowseIncludeSubtypesFalseExcludesProperSubtypes(t *testing.T) {
 	exactRefs := len(refs)
 
 	switch {
-	case exactRefs == 0 && knownBug != "":
-		t.Errorf("this now passes (the browse with includeSubtypes=false " +
-			"returned no reference) - delete the knownBug constant, every " +
-			"arm that reads it, and anything only those arms used, in the " +
-			"commit that fixed it")
 	case exactRefs == 0:
 		t.Logf("the browse with includeSubtypes=false returned no reference")
-	case knownBug != "":
-		t.Logf("known bug: %s (the browse with includeSubtypes=false "+
-			"returned %d references, among them the HasOrderedComponent "+
-			"child, which the clause's false case excludes)", knownBug,
-			exactRefs)
 	default:
-		// The constant is gone and the wrong result stands: a plain
-		// red, not a log line, so a deleted constant cannot silence the
-		// behaviour it stood for.
 		t.Errorf("the browse with includeSubtypes=false returned %d "+
 			"references; the clause's false case returns only instances of "+
 			"the referenceTypeId itself, and the HasOrderedComponent child "+

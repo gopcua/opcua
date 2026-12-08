@@ -19,14 +19,12 @@
 // Both arms of the clause's last sentence keep the body on the object - a
 // decoder that "decode[s] the object body" holds it as the ByteString the
 // Encoding byte says it is, and one that treats it "as opaque data" holds
-// it as bytes. gopcua's decoder takes neither arm: it skips the body in the
-// stream - which the clause permits, and this row does not score - and then
-// drops it, leaving Value nil with the EncodingMask still saying a ByteString
-// body is encoded. Table 25 of the same clause says "The length shall be
-// specified if the body is encoded", so the object the decoder produced is
-// one its own encoder cannot emit: ua.Encode on it panics
-// (reflect.ValueOf(nil).Type()), and the panic takes the process with it.
-// That is the defect this row scores, on the encode side.
+// it as bytes. Until https://github.com/gopcua/opcua/pull/940, gopcua's
+// decoder took neither arm: it dropped the body, leaving Value nil with the
+// EncodingMask still saying a ByteString body is encoded. Table 25 of the
+// same clause says "The length shall be specified if the body is encoded",
+// so that object was one its own encoder could not emit: ua.Encode on it
+// panicked (reflect.ValueOf(nil).Type()). The row scores the encode side.
 //
 // The nearest row is nil_builtin_encodes_as_its_null_value_test.go, which
 // encodes a nil *ExtensionObject and requires the null bytes. This row
@@ -69,10 +67,6 @@ import (
 )
 
 func TestUnrecognizedExtensionObjectEncodesAgain(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the decoder drops the body of an ExtensionObject whose type it does not recognize, and the encoder panics on the object the decoder leaves behind"
-
 	// Table 25's ExtensionObject: a FourByte NodeId naming ns=2;i=1234 (no
 	// registry holds it), Encoding 0x01 (the body is a ByteString), Length
 	// 8, and an eight-byte body.
@@ -107,20 +101,12 @@ func TestUnrecognizedExtensionObjectEncodesAgain(t *testing.T) {
 	out, err, panicked := encodeRecovering(e)
 
 	switch {
-	case panicked != "" && knownBug != "":
-		t.Logf("known bug: %s (encoding the object its own decoder produced panicked (%s))", knownBug, panicked)
 	case panicked != "":
 		t.Errorf("encoding an ExtensionObject whose type the decoder does not recognize panicked (%s)", panicked)
-	case err != nil && knownBug != "":
-		t.Logf("known bug: %s (encoding the object its own decoder produced failed: %v)", knownBug, err)
 	case err != nil:
 		t.Errorf("encoding an ExtensionObject whose type the decoder does not recognize failed: %v", err)
-	case !bytes.Equal(out, packet) && knownBug != "":
-		t.Logf("known bug: %s (it encoded % x where % x went in)", knownBug, out, packet)
 	case !bytes.Equal(out, packet):
 		t.Errorf("the ExtensionObject encoded to % x where % x went in: an object whose mask says a body is encoded lost that body", out, packet)
-	case knownBug != "":
-		t.Errorf("this now passes (the object encoded to the %d bytes it decoded from) - delete the knownBug constant, every arm that reads it, and anything only those arms used, in the commit that fixed it", len(out))
 	default:
 		t.Logf("an ExtensionObject whose type the decoder does not recognize decoded and encoded again, and the %d bytes that went in came back out", len(out))
 	}

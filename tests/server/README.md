@@ -136,7 +136,8 @@ One constant stands per row below that says so, declared inside its test functio
 
 | row | state |
 |---|---|
-| `browse_include_subtypes_false_excludes_proper_subtypes_test.go` | `knownBug` stands: with `includeSubtypes=false`, Browse still returns references whose type is a proper subtype of the requested one (`server/view_service.go`, `suitableRefType`). https://github.com/gopcua/opcua/pull/950 does not fix this half. |
+| `browse_include_subtypes_false_excludes_proper_subtypes_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/950 made `suitableRefType` match only the exact type when `includeSubtypes=false`. |
+| `browse_include_subtypes_returns_only_the_exact_reference_type_test.go` | no constant; it landed after https://github.com/gopcua/opcua/pull/950, which fixed the crash it guards (measured 2026-12-07: `panic: runtime error: slice bounds out of range [:55:54]` 3 of 3 runs without the fix, passes 3 of 3 with it). |
 | `hello_answered_after_a_client_resets_before_its_hello_test.go` | `knownBug` stands: the accept loop takes a client's reset before its Hello for a closed listener and stops accepting. https://github.com/gopcua/opcua/pull/928 fixes it. |
 | `hello_answered_while_another_client_stays_silent_test.go` | `knownBug` stands: the UACP handshake runs inside the accept loop with no deadline, so a silent client blocks every later one. https://github.com/gopcua/opcua/pull/928 fixes it. |
 | `create_subscription_answers_after_cancel_with_queued_notifications_test.go` | `knownBug` stands: a cancelled subscription's queued notifications wedge the server's message loop. https://github.com/gopcua/opcua/pull/929 fixes it (about 30 s per run on `main`, the wedge's shutdown). |

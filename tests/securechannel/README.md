@@ -116,14 +116,10 @@ says which stages its own check covers; the check the rows share is
 
 ## The knownBug ledger
 
-One constant stands:
-`error_message_reaches_the_caller_test.go` (OPC 10000-6 §7.1.5): an
-Error message that refuses the channel carries no request id, so the
-channel drops it and the dialling caller sees EOF instead of the status.
-https://github.com/gopcua/opcua/pull/903 (issue #613) fixes it; the
-constant is deleted in the commit that merges it.
-
-Four rows pass and carry no constant:
+No constant stands. Five rows pass and carry none:
+`error_message_reaches_the_caller_test.go`, which
+https://github.com/gopcua/opcua/pull/903 closed by failing the requests
+in flight with an Error message that matches no request (issue #613),
 `security_token_lifetime_is_measured_from_receipt_test.go`, which PR
 #911 closed by measuring the token's lifetime from receipt,
 `service_fault_leaves_the_channel_open_test.go`, which PR #904 closed
