@@ -231,7 +231,7 @@ func (s *SubscriptionService) Publish(sc *uasc.SecureChannel, r ua.Request, reqI
 		return response, nil
 	}
 
-	// Part 4, 5.13.5: a session without subscriptions gets Bad_NoSubscription
+	// Part 4, 5.14.5: a session without subscriptions gets Bad_NoSubscription
 	// right away. Queueing the request would leave the client waiting forever.
 	if !s.hasSubscriptions(session) {
 		return &ua.PublishResponse{
@@ -598,8 +598,13 @@ func (s *Subscription) run() {
 		}
 		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil {
 			// The channel of this publish request is gone (the client reconnected
-			// or went away). Keep the notifications for the next publish request;
-			// the subscription only expires via the lifetime counter.
+			// or went away). Keep the notifications and their sequence number for
+			// the next publish request, so the client sees no gap; the
+			// subscription only expires via the lifetime counter.
+			s.SequenceID--
+			if s.SequenceID == 0 {
+				s.SequenceID = ^uint32(0)
+			}
 			if s.srv.srv.cfg.logger != nil {
 				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
 			}
