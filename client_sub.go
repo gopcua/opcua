@@ -783,7 +783,7 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 // seqAlreadyDelivered reports whether seq names a notification the client
 // has already delivered, given lastSeq, the highest sequence number it has
 // delivered for the subscription. A server assigns the numbers in order and
-// they wrap from 2^32-1 back to 1 (Part 4, 7.38), so compare them on that
+// they wrap from 2^32-1 back to 1 (Part 4, 5.14.1.1), so compare them on
 // ring: a number at or behind lastSeq was delivered before.
 func seqAlreadyDelivered(lastSeq, seq uint32) bool {
 	return seq == lastSeq || seq-lastSeq > 0x80000000

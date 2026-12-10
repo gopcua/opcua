@@ -402,7 +402,7 @@ func TestMonitorSubscriptionsSnapshotsStateBeforePublish(t *testing.T) {
 // TestSeqAlreadyDelivered checks the sequence number comparison behind the
 // duplicate suppression in handleNotification_NeedsSubMuxLock. A notification
 // at or behind the highest number the client has delivered is a repeat, and
-// the numbers wrap from 2^32-1 back to 1 (Part 4, 7.38), so a comparison on
+// the numbers wrap from 2^32-1 back to 1 (Part 4, 5.14.1.1), so a comparison on
 // the plain integers would call the first notification after the wrap a
 // repeat and drop it.
 func TestSeqAlreadyDelivered(t *testing.T) {
