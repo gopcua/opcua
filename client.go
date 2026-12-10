@@ -194,6 +194,13 @@ type Client struct {
 	// publishFunc is c.publish; tests replace it to hold a publish open.
 	publishFunc func(ctx context.Context) error
 
+	// publishAt records when the publish loop last sent a PublishRequest
+	// and publishSawData whether its answer carried notification data.
+	// Only the publish loop's goroutine touches them, in publish() and
+	// pacePublish(), so they need no lock. See pacePublish.
+	publishAt      time.Time
+	publishSawData bool
+
 	// wakech nudges the publish loop to re-check publishPaused. It only carries
 	// a "something may have changed" hint, never state, so wake-ups are safe to
 	// coalesce or drop.

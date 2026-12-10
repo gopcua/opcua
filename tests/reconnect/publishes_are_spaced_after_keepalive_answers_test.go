@@ -93,6 +93,12 @@
 // releasePendingPublish, the depth from getMaxPendingPublishes); a keep-alive
 // response takes the same path as a data one, so this server spins it too.
 // node-opcua, UA-.NETStandard and asyncua were not read.
+//
+// gopcua passes it since the pacing fix: after an answer without data the
+// publish loop waits before the next Publish, a tenth of the shortest
+// revised publishing interval clamped to between 10 ms and 5 s
+// (client_sub.go, pacePublish), about ten requests per interval against
+// the bound of twenty.
 
 package reconnect
 
@@ -132,11 +138,6 @@ const (
 const _ = uint64(scoredWindow - publishingInterval)
 
 func TestPublishesAreSpacedAfterKeepaliveAnswers(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it. It links
-	// no issue because none has been filed upstream yet.
-	const knownBug = "the publish loop sends its next Publish the moment the previous answer arrives, so a server that answers every Publish at once with a keep-alive sets the client's request rate, and the loop spins at network speed"
-
 	run := runImmediateKeepaliveScenario()
 
 	if why := setupFailed(run); why != "" {
@@ -151,20 +152,13 @@ func TestPublishesAreSpacedAfterKeepaliveAnswers(t *testing.T) {
 	bound := maxPublishesPerInterval * int(scoredWindow/publishingInterval)
 	perInterval := published / int(scoredWindow/publishingInterval)
 
-	switch {
-	case published > bound && knownBug != "":
-		t.Logf("known bug: %s (the client sent %d Publish requests after the subscription was created in a %s window, about %d per revised publishing interval of %s, where the bound is %d per interval)",
-			knownBug, published, scoredWindow, perInterval, publishingInterval, maxPublishesPerInterval)
-	case published <= bound && knownBug != "":
-		t.Errorf("this now passes (the client sent %d Publish requests after the subscription was created in a %s window, about %d per revised publishing interval of %s, at or under the bound of %d per interval) - delete the knownBug constant, every arm that reads it, and anything only those arms used, in the commit that fixed it",
-			published, scoredWindow, perInterval, publishingInterval, maxPublishesPerInterval)
-	case published <= bound:
-		t.Logf("the client sent %d Publish requests after the subscription was created in a %s window, about %d per revised publishing interval of %s, at or under the bound of %d per interval",
-			published, scoredWindow, perInterval, publishingInterval, maxPublishesPerInterval)
-	default:
+	if published > bound {
 		t.Errorf("the client sent %d Publish requests after the subscription was created in a %s window, about %d per revised publishing interval of %s, above the bound of %d per interval, so the server's answer rate set the client's request rate",
 			published, scoredWindow, perInterval, publishingInterval, maxPublishesPerInterval)
+		return
 	}
+	t.Logf("the client sent %d Publish requests after the subscription was created in a %s window, about %d per revised publishing interval of %s, at or under the bound of %d per interval",
+		published, scoredWindow, perInterval, publishingInterval, maxPublishesPerInterval)
 }
 
 // runImmediateKeepaliveScenario drives the AnswersPublishesAtOnce server: it
