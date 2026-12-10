@@ -125,15 +125,24 @@ against a known-good implementation. Where a row's verdict rests on a
 *client's* interpretation of what the server sent — any row whose
 evidence is "the client received" — the reading is another stack's
 *client*, because that is the half whose judgement is being trusted.
-None has been read for the rows here; their headers say so, so
-silence means nobody checked rather than nothing to report.
+The rows added on 2026-11-27 were checked against open62541's server
+source and name what they read in their headers; the earlier rows read
+none, and their headers say so, so silence means nobody checked rather
+than nothing to report.
 
-## The knownBug ledger, 2026-11-06
+## The knownBug ledger, 2026-11-27
 
-One constant stands per row below, declared inside its test function.
+One constant stands per row below that says so, declared inside its test function.
 
 | row | state |
 |---|---|
+| `browse_include_subtypes_false_excludes_proper_subtypes_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/950 made `suitableRefType` match only the exact type when `includeSubtypes=false`. |
+| `browse_include_subtypes_returns_only_the_exact_reference_type_test.go` | no constant; it landed after https://github.com/gopcua/opcua/pull/950, which fixed the crash it guards (measured 2026-12-07: `panic: runtime error: slice bounds out of range [:55:54]` 3 of 3 runs without the fix, passes 3 of 3 with it). |
+| `hello_answered_after_a_client_resets_before_its_hello_test.go` | `knownBug` stands: the accept loop takes a client's reset before its Hello for a closed listener and stops accepting. https://github.com/gopcua/opcua/pull/928 fixes it. |
+| `hello_answered_while_another_client_stays_silent_test.go` | `knownBug` stands: the UACP handshake runs inside the accept loop with no deadline, so a silent client blocks every later one. https://github.com/gopcua/opcua/pull/928 fixes it. |
+| `create_subscription_answers_after_cancel_with_queued_notifications_test.go` | `knownBug` stands: a cancelled subscription's queued notifications wedge the server's message loop. https://github.com/gopcua/opcua/pull/929 fixes it (about 30 s per run on `main`, the wedge's shutdown). |
+| `publish_answered_on_the_new_channel_after_reactivation_test.go` | `knownBug` stands: Publish responses go to the channel the subscription was created on, so a client that re-activated its session on a new channel gets no answer. https://github.com/gopcua/opcua/pull/934 fixes it. |
+| `publish_without_subscriptions_answers_bad_no_subscription_test.go` | `knownBug` stands: a Publish on a session without subscriptions is queued and never answered. https://github.com/gopcua/opcua/pull/934 fixes it. |
 | `read_while_writing_is_race_free_test.go` | `knownBug` stands: `MapNamespace.Attribute` reads `ns.Data` without the namespace lock (`server/namespace_map.go:195 and :256`) while `SetValue` writes it under the lock. Measured 2026-11-05: `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/`. |
 | `setvalue_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.41s under `-race`). It exists to catch the regression the fix for the row above invites: with an RLock added to `Attribute` — the obvious fix — `SetValue` wedges (measured, 6.35s, "did not return within 5s"). |
 | `setattribute_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.45s under `-race`). Same guard, at the call site a client Write lands on. |
@@ -160,7 +169,9 @@ the calling goroutine while the caller holds the namespace lock
   checkable in this tree, and the first author with the Part 3 text in
   front of them should confirm or correct it.
 - **Q6 reads**: at least one other server's source read against each
-  row, per the six questions in `../README.md`. None has been read.
+  row, per the six questions in `../README.md`. The rows added on
+  2026-11-27 have open62541 read against them; the earlier rows have
+  none, and their headers say so.
 - **A wire recorder around the in-tree server**, if a future row's
   verdict must rest on bytes the server actually sent. The recorder in
   `tests/reconnect/harness.go` is welded into that package's scripted
