@@ -146,8 +146,16 @@ type Client struct {
 	// cfg is the configuration for the client.
 	cfg *Config
 
-	// conn is the open connection
-	conn *uacp.Conn
+	// atomicConn is the open connection.
+	//
+	// Stored atomically because Close() reads it on the caller's goroutine
+	// while monitor() writes it from Dial() during an auto-reconnect. With
+	// a plain field the race detector reports a write/read race whenever a
+	// client is closed while it is re-dialling — a realistic sequence, e.g.
+	// a server dropping and the owner stopping the client mid-reconnect.
+	// The secure channel and session below are already stored this way for
+	// the same reason; the connection was the one shared field left plain.
+	atomicConn atomic.Value // *uacp.Conn
 
 	// sechan is the open secure channel.
 	atomicSechan atomic.Value // *uasc.SecureChannel
@@ -166,11 +174,30 @@ type Client struct {
 	// for all active subscriptions.
 	pendingAcks []*ua.SubscriptionAcknowledgement
 
-	// pausech pauses the subscription publish loop
-	pausech chan struct{}
+	// publishPaused is the single source of truth for whether the subscription
+	// publish loop should be running. pauseSubscriptions/resumeSubscriptions
+	// only ever store true/false here.
+	//
+	// It replaces the former pausech/resumech edge-triggered channels: both
+	// were read by the same select in monitorSubscriptions, so a resume racing
+	// a pause could be picked first and discarded, leaving the pause to park
+	// the loop forever. A level has no such race. See
+	// https://github.com/gopcua/opcua/issues/895.
+	publishPaused atomic.Bool
 
-	// resumech resumes subscription publish loop
-	resumech chan struct{}
+	// publishStateMu serializes resumeSubscriptions and pauseAfterPublishError.
+	publishStateMu sync.Mutex
+
+	// publishResumeGen counts calls to resumeSubscriptions.
+	publishResumeGen atomic.Uint64
+
+	// publishFunc is c.publish; tests replace it to hold a publish open.
+	publishFunc func(ctx context.Context) error
+
+	// wakech nudges the publish loop to re-check publishPaused. It only carries
+	// a "something may have changed" hint, never state, so wake-ups are safe to
+	// coalesce or drop.
+	wakech chan struct{}
 
 	// mcancel stops subscription publish loop
 	mcancel func()
@@ -216,12 +243,12 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		sechanErr:   make(chan error, 1),
 		subs:        make(map[uint32]*Subscription),
 		pendingAcks: make([]*ua.SubscriptionAcknowledgement, 0),
-		pausech:     make(chan struct{}, 2),
-		resumech:    make(chan struct{}, 2),
+		wakech:      make(chan struct{}, 1),
 		stateCh:     cfg.stateCh,
 		stateFunc:   cfg.stateFunc,
 	}
 	c.pauseSubscriptions(context.Background())
+	c.publishFunc = c.publish
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)
@@ -405,7 +432,7 @@ func (c *Client) monitor(ctx context.Context) {
 						// todo(fs): down.
 						//
 						// https://github.com/gopcua/opcua/pull/470
-						c.conn.Close()
+						c.conn().Close()
 						if sc := c.SecureChannel(); sc != nil {
 							sc.Close()
 							c.setSecureChannel(nil)
@@ -465,6 +492,13 @@ func (c *Client) monitor(ctx context.Context) {
 							continue
 						}
 						dlog.Printf("namespaces updated")
+
+						// the restored session still owns its subscriptions
+						// on the server, so republish them to recover the
+						// notifications missed while the connection was down.
+						// restoreSubscriptions recreates the ones the server
+						// has already dropped.
+						subsToRepublish = c.SubscriptionIDs()
 
 						action = restoreSubscriptions
 
@@ -614,19 +648,20 @@ func (c *Client) Dial(ctx context.Context) error {
 	}
 
 	var err error
-	c.conn, err = c.cfg.dialer.Dial(ctx, c.endpointURL)
+	conn, err := c.cfg.dialer.Dial(ctx, c.endpointURL)
+	c.setConn(conn)
 	if err != nil {
 		return err
 	}
 
-	sc, err := uasc.NewSecureChannel(c.endpointURL, c.conn, c.cfg.sechan, c.sechanErr)
+	sc, err := uasc.NewSecureChannel(c.endpointURL, c.conn(), c.cfg.sechan, c.sechanErr)
 	if err != nil {
-		c.conn.Close()
+		c.conn().Close()
 		return err
 	}
 
 	if err := sc.Open(ctx); err != nil {
-		c.conn.Close()
+		c.conn().Close()
 		return err
 	}
 	c.setSecureChannel(sc)
@@ -661,8 +696,8 @@ func (c *Client) Close(ctx context.Context) error {
 
 	// close the connection but ignore the error since there isn't
 	// anything we can do about it anyway
-	if c.conn != nil {
-		c.conn.Close()
+	if c.conn() != nil {
+		c.conn().Close()
 	}
 
 	return nil
@@ -704,6 +739,20 @@ func (c *Client) publishTimeout() time.Duration {
 
 func (c *Client) setPublishTimeout(d time.Duration) {
 	c.atomicPublishTimeout.Store(d)
+}
+
+// conn returns the active connection, or nil when none is open.
+func (c *Client) conn() *uacp.Conn {
+	v := c.atomicConn.Load()
+	if v == nil {
+		return nil
+	}
+	cc, _ := v.(*uacp.Conn)
+	return cc
+}
+
+func (c *Client) setConn(cc *uacp.Conn) {
+	c.atomicConn.Store(cc)
 }
 
 // SecureChannel returns the active secure channel.
@@ -811,8 +860,9 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 
 		err := sc.VerifySessionSignature(res.ServerCertificate, nonce, res.ServerSignature.Signature)
 		if err != nil {
-			log.Printf("error verifying session signature: %s", err)
-			return nil
+			// The server did not prove possession of the certificate it sent,
+			// so the session shall not be used (OPC 10000-4 §6.1.8).
+			return errors.Errorf("error verifying session signature: %w", err)
 		}
 
 		// Ensure we have a valid identity token that the server will accept before trying to activate a session
@@ -875,8 +925,8 @@ func (c *Client) ActivateSession(ctx context.Context, s *Session) error {
 	stats.Client().Add("ActivateSession", 1)
 	sig, sigAlg, err := sc.NewSessionSignature(s.serverCertificate, s.serverNonce)
 	if err != nil {
-		log.Printf("error creating session signature: %s", err)
-		return nil
+		// Without a ClientSignature the request is not sent (OPC 10000-4 §5.6.3.1).
+		return errors.Errorf("error creating session signature: %w", err)
 	}
 
 	switch tok := s.cfg.UserIdentityToken.(type) {
