@@ -27,7 +27,20 @@ func TestAutoReconnection(t *testing.T) {
 	srv := NewPythonServer("reconnection_server.py")
 	defer srv.Close()
 
-	c, err := opcua.NewClient(srv.Endpoint, srv.Opts...)
+	// Polling c.State() misses a reconnect that completes between two polls,
+	// which happens on Windows where a 1 ms sleep can last about 15 ms.
+	downC := make(chan struct{}, 1)
+	opts := append(srv.Opts, opcua.StateChangedFunc(func(s opcua.ConnState) {
+		if s == opcua.Connected {
+			return
+		}
+		select {
+		case downC <- struct{}{}:
+		default:
+		}
+	}))
+
+	c, err := opcua.NewClient(srv.Endpoint, opts...)
 	require.NoError(t, err, "NewClient failed")
 
 	err = c.Connect(ctx)
@@ -97,34 +110,17 @@ func TestAutoReconnection(t *testing.T) {
 			msg := <-ch
 			require.NoError(t, msg.Error, "No error expected for first value")
 
-			downC := make(chan struct{}, 1)
+			// drop state changes left over from the previous subtest
+			select {
+			case <-downC:
+			default:
+			}
+
 			dTimeout := time.NewTimer(disconnectTimeout)
 			go c.Call(ctx, tt.req)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				// make sure the connection is down
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-						if c.State() != opcua.Connected {
-							downC <- struct{}{}
-							return
-						}
-						// HACK: scanning the state of client to determine if the connection has failed
-						// is not good pratice, as with powerful machine the reconnection could be faster
-						// then 1 ms and it will not detect the change, a solution could be a state event
-						// or a reconnection counter
-						time.Sleep(1 * time.Millisecond)
-					}
-				}
-			}()
-
 			select {
 			case <-dTimeout.C:
-				cancel()
 				require.Fail(t, "Timeout reached, the connection did not go down as expected")
 			case <-downC:
 			}

@@ -8,8 +8,10 @@ server = None
 
 # HACK: opcua does not support sending error message
 def send_error_message(status_code, reason="test bench simulation"):
-  # take the first transport they all have the same processor
-  transport = server.iserver.asyncio_transports[0]
+  # The client's current connection is the newest one. An older connection
+  # stays in the list until the server handles the close, and an error written
+  # there never reaches the client.
+  transport = server.iserver.asyncio_transports[-1]
   processor = transport._protocol.processor
 
   response = ua.ErrorMessage()
