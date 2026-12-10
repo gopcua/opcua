@@ -475,13 +475,111 @@ func (c *Client) monitorSubscriptions(ctx context.Context) {
 	}
 }
 
+// Publish-loop pacing.
+//
+// Part 4, 5.14.5.1 expects the server to queue Publish requests and
+// answer each one once data or a keep-alive is due. A server that
+// answers each one immediately instead, with a keep-alive or a
+// ServiceFault, gets the next request at network speed, so the loop
+// waits before sending the next one. The subscription cannot produce
+// the next answer before its publishing interval has elapsed (Part 4,
+// 5.14.2.2, RevisedPublishingInterval: "The actual publishing interval
+// that the Server will use"), so asking again sooner cannot get data
+// faster.
+const (
+	// publishPaceDivisor divides the shortest revised publishing interval
+	// into the wait between requests that follow an answer without data.
+	publishPaceDivisor = 10
+
+	// publishPaceMinInterval bounds the wait from below so that pacing
+	// stays effective for fast subscriptions, and stands in for a revised
+	// publishing interval of zero or less, which Part 4, 5.14.2 says the
+	// server revises to the fastest interval it supports.
+	publishPaceMinInterval = 10 * time.Millisecond
+
+	// publishPaceMaxInterval bounds the wait from above, so a slow
+	// publishing interval does not hold the next request minutes away
+	// once data is due again.
+	publishPaceMaxInterval = 5 * time.Second
+)
+
+// publishPaceInterval returns the wait between PublishRequests after an
+// answer without data, or zero when there is no subscription to derive
+// a wait from.
+func (c *Client) publishPaceInterval() time.Duration {
+	c.subMux.RLock()
+	defer c.subMux.RUnlock()
+
+	pace := time.Duration(0)
+	for _, s := range c.subs {
+		// paramsMu, not subMux: subMux guards the map, and ModifySubscription
+		// writes the revised fields under the subscription's paramsMu, so
+		// the read takes that lock too.
+		s.paramsMu.Lock()
+		i := s.RevisedPublishingInterval
+		s.paramsMu.Unlock()
+		if i <= 0 {
+			i = publishPaceMinInterval
+		}
+		if pace == 0 || i < pace {
+			pace = i
+		}
+	}
+	if pace == 0 {
+		return 0
+	}
+	pace /= publishPaceDivisor
+	if pace < publishPaceMinInterval {
+		pace = publishPaceMinInterval
+	}
+	if pace > publishPaceMaxInterval {
+		pace = publishPaceMaxInterval
+	}
+	return pace
+}
+
+// pacePublish delays the publish loop after an answer without data, see
+// publishPaceInterval. It is a no-op after answers with data and when no
+// subscription is registered.
+func (c *Client) pacePublish(ctx context.Context) error {
+	if c.publishSawData {
+		return nil
+	}
+	if pace := c.publishPaceInterval(); pace > 0 {
+		if wait := pace - time.Since(c.publishAt); wait > 0 {
+			dlog := debug.NewPrefixLogger("publish: ")
+			dlog.Printf("pacing publish loop for %v", wait)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.wakech:
+				// A wake-up means the pause/resume state changed. Send now
+				// and let the loop re-evaluate it at the top of its next
+				// iteration.
+			case <-time.After(wait):
+			}
+		}
+	}
+	return nil
+}
+
 // publish sends a publish request and handles the response.
 func (c *Client) publish(ctx context.Context) error {
 	dlog := debug.NewPrefixLogger("publish: ")
 
+	if err := c.pacePublish(ctx); err != nil {
+		return err
+	}
+
 	c.subMux.RLock()
 	dlog.Printf("pendingAcks=%s", debug.ToJSON(c.pendingAcks))
 	c.subMux.RUnlock()
+
+	// Record the send time and assume an answer without data; the
+	// default case below sets publishSawData again when the answer
+	// carries some.
+	c.publishSawData = false
+	c.publishAt = time.Now()
 
 	// send the next publish request
 	// note that res contains data even if an error was returned
@@ -556,6 +654,10 @@ func (c *Client) publish(ctx context.Context) error {
 			dlog.Printf("error: unknown subscription %d", res.SubscriptionID)
 			return nil
 		}
+
+		// The answer carries data unless it is a keep-alive, see
+		// handleNotification_NeedsSubMuxLock.
+		c.publishSawData = len(res.NotificationMessage.NotificationData) > 0
 
 		// handle the publish response for a specific subscription
 		c.handleNotification_NeedsSubMuxLock(sub, res)

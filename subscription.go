@@ -133,14 +133,16 @@ func (s *Subscription) ModifySubscription(ctx context.Context, params Subscripti
 		return nil, err
 	}
 
-	// update subscription parameters
+	// Update the parameters and the revised parameters under the same
+	// lock: a reader that takes paramsMu must see the pair from one
+	// server response, and both readers take it — publishTimeout here,
+	// publishPaceInterval from the publish goroutine.
 	s.paramsMu.Lock()
 	s.params = &params
-	s.paramsMu.Unlock()
-	// update revised subscription parameters
 	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval) * time.Millisecond
 	s.RevisedLifetimeCount = res.RevisedLifetimeCount
 	s.RevisedMaxKeepAliveCount = res.RevisedMaxKeepAliveCount
+	s.paramsMu.Unlock()
 
 	return res, nil
 }
@@ -318,7 +320,11 @@ func (s *Subscription) SetTriggering(ctx context.Context, triggeringItemID uint3
 }
 
 func (s *Subscription) publishTimeout() time.Duration {
+	// The revised fields change under paramsMu in ModifySubscription; take
+	// the lock to read a pair from one server response.
+	s.paramsMu.Lock()
 	keepAlive := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval
+	s.paramsMu.Unlock()
 	if keepAlive > uasc.MaxTimeout/3*2 {
 		return uasc.MaxTimeout
 	}
