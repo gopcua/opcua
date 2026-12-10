@@ -122,6 +122,11 @@ type recorder struct {
 	requests []requestRecord
 	accepts  []time.Time // when each connection was accepted, refused ones included
 
+	// publishes is how many Publish requests have been recorded so far, so
+	// a scenario watching a run that has not ended can ask for one number
+	// rather than a scan of the whole request log under the lock.
+	publishes int
+
 	// heldOnCommand is a copy of runOptions.HeldPublishOnCommand. The
 	// writes to subsDeleted and subsRecreated check it, and heldAnswered is
 	// set only by answerHeldPublish, which only a run with the option calls,
@@ -244,6 +249,17 @@ func (o *recorder) deliveryCount() int {
 	return len(o.deliveries)
 }
 
+// publishCount is how many Publish requests the server has recorded so far.
+// Unlike the runRecord a row reads, it counts a run that is still going: a
+// scenario that watches its own stream while it runs polls it, as
+// runImmediateKeepaliveScenario does to see the stream go live and to see it
+// was still live when its scored window closed.
+func (o *recorder) publishCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.publishes
+}
+
 // recordRequest takes the decoded request, so the call site does not need to
 // know which services carry something worth keeping.
 func (o *recorder) recordRequest(connID int, req ua.Request) {
@@ -268,6 +284,7 @@ func (o *recorder) recordRequest(connID int, req ua.Request) {
 	// subscription id is checked because a Publish carries whatever the
 	// client put in it, and only this subscription's queue is being read.
 	if rr.Service == "PublishRequest" {
+		o.publishes++
 		for _, a := range rr.Acks {
 			if a.SubID == SubID {
 				if o.acked == nil {
@@ -989,20 +1006,6 @@ func freshDeliveriesAfterFault(faulted, post runRecord) []uint32 {
 	return out
 }
 
-// waitOn polls ok until it holds and returns "" then, or the reason when the
-// deadline passes first.
-func waitOn(reason string, ok func() bool) string {
-	deadline := time.After(10 * time.Second)
-	for !ok() {
-		select {
-		case <-deadline:
-			return reason
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	return ""
-}
-
 // server is the scripted fixture the client under test talks to.
 type server struct {
 	rec      *recorder
@@ -1211,6 +1214,14 @@ func (s *server) serve(ctx context.Context, connID int, c *uacp.Conn) {
 			continue
 		}
 		if _, isPublish := req.(*ua.PublishRequest); isPublish {
+			// AnswersPublishesAtOnce is the broken server: the answer leaves
+			// the moment the request arrives, so nothing on the server paces
+			// the stream and the client's own request rate is the only brake
+			// on it. See the option.
+			if s.opts.AnswersPublishesAtOnce {
+				send(msg.RequestID, resp)
+				continue
+			}
 			// Paced off the receive path: the response goes out from a timer
 			// of its own, so a Publish waiting out publishPacing delays no
 			// other request queued on this connection. It used to sleep here,
@@ -1658,6 +1669,32 @@ type runOptions struct {
 	// none of this changes what gopcua is scored on. The run shape is the
 	// test's own rather than runScenario's, because that one is the drop's.
 	HeldPublishOnCommand bool
+	// AnswersPublishesAtOnce makes the server answer every Publish the
+	// moment it arrives, instead of publishPacing later. This is not a
+	// conforming server: OPC 10000-4 §5.14.1.1(c) has one queue each Publish
+	// and answer at most one per Subscription per publishing cycle ("Publish
+	// requests are normally queued to the Session as they are received, and
+	// one is de-queued and processed by a Subscription related to this
+	// Session for each publishing cycle, if there are Notifications to
+	// report"), and §5.14.5.1 makes that queueing
+	// the expectation the client's request rate rests on ("It is expected
+	// that the Publish requests are queued in the Server") while allowing the
+	// client to send at whatever rate it likes ("the Client may wish to issue
+	// a Publish request immediately after creating a Subscription, and
+	// thereafter, immediately after receiving a Publish response"). This
+	// server also never returns Bad_TooManyPublishRequests, §5.14.5.1's own
+	// brake on an unbounded request rate. §5.14.1.1 has a Client be
+	// prepared for the answers regardless ("A Client shall be prepared for
+	// receiving Publish responses for a Subscription more frequently than the
+	// corresponding publishing interval"), and the row that owns this option
+	// scores that preparedness: with nothing on the server pacing or refusing
+	// the stream, the client's request rate is the only brake left. Servers
+	// that answer every Publish at once exist; the row exists because one of
+	// them was measured burning a client core. The default answers stay
+	// paced, because every other run in this package holds a Publish or
+	// answers one per publishing cycle, and would otherwise flood its own
+	// request log the way the publishPacing comment describes.
+	AnswersPublishesAtOnce bool
 	// ReconnectInterval is the client's wait between reconnection attempts;
 	// zero means 100ms.
 	ReconnectInterval time.Duration
@@ -1820,4 +1857,18 @@ func runScenario(opts runOptions) runRecord {
 
 	srv.snapshot(&out)
 	return out
+}
+
+// waitOn polls ok until it holds and returns "" then, or the reason when the
+// deadline passes first.
+func waitOn(reason string, ok func() bool) string {
+	deadline := time.After(10 * time.Second)
+	for !ok() {
+		select {
+		case <-deadline:
+			return reason
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
 }
