@@ -9,6 +9,7 @@ import (
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
+	"github.com/gopcua/opcua/internal/servicefault"
 	"github.com/gopcua/opcua/stats"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -627,7 +628,7 @@ func (c *Client) publish(ctx context.Context) error {
 		dlog.Printf("error: no subscriptions but the publishing loop is still running: %s", err)
 		return err
 
-	case fault != ua.StatusOK && !uasc.ChannelLost(fault):
+	case fault != ua.StatusOK && !servicefault.ChannelLost(fault):
 		// The fault is the server's answer to this Publish alone
 		// (OPC 10000-4 §5.3): the statuses that take the channel or the
 		// session away are handled above or park below, and every other
