@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import sys
 from opcua import ua, Server
 from opcua.common.callback import CallbackType
 from opcua.ua.ua_binary import struct_to_binary, header_to_binary
@@ -13,6 +14,7 @@ def send_error_message(status_code, reason="test bench simulation"):
   # there never reaches the client.
   transports = server.iserver.asyncio_transports
   if not transports:
+    print("send_error_message: no connection to write the error to", file=sys.stderr)
     return
   transport = transports[-1]
   processor = transport._protocol.processor

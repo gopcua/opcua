@@ -109,7 +109,7 @@ func TestAutoReconnection(t *testing.T) {
 
 			select {
 			case <-time.After(reconnectionTimeout):
-				require.Fail(t, "Timeout reached, no value before the failure")
+				require.Fail(t, "Timeout reached, no value arrived before the failure was triggered")
 			case msg := <-ch:
 				require.NoError(t, msg.Error, "No error expected for first value")
 			}
