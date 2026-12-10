@@ -11,7 +11,10 @@ def send_error_message(status_code, reason="test bench simulation"):
   # The client's current connection is the newest one. An older connection
   # stays in the list until the server handles the close, and an error written
   # there never reaches the client.
-  transport = server.iserver.asyncio_transports[-1]
+  transports = server.iserver.asyncio_transports
+  if not transports:
+    return
+  transport = transports[-1]
   processor = transport._protocol.processor
 
   response = ua.ErrorMessage()
