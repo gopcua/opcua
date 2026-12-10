@@ -71,11 +71,9 @@ that main.
 | `republish_after_reconnect_test.go` | the client never asked for the notification it missed |
 | `republish_asks_for_each_missed_number_test.go` | the client never asked for what it missed, so there was no loop to walk |
 
-Two rows carry a constant today.
+One row carries a constant today.
 `no_acknowledgements_when_nothing_is_available_test.go` is the one 907
-did not fix;
-`publishes_are_spaced_after_keepalive_answers_test.go` scores the publish
-loop's request rate against a server that answers every Publish at once. `data_resumes_after_late_bad_no_subscription_test.go`,
+did not fix. `data_resumes_after_late_bad_no_subscription_test.go`,
 written after 907, passes and carries no constant:
 https://github.com/gopcua/opcua/pull/957 closed it by making the publish
 loop pause itself after a failed Publish only when no pause or resume
