@@ -10,7 +10,7 @@ import (
 // TestGetInstancesBySecureChannelIDReturnsACopy verifies that the slice
 // a chunk's instances are looked up in is the caller's own copy: a
 // renewal files the new instance under the instances lock from its own
-// goroutine (scheduleRenewal, OPC 10000-4 §5.5.2.1: "Clients should
+// goroutine (scheduleRenewal, OPC 10000-4 §5.6.2.1: "Clients should
 // request a new SecurityToken after 75 % of its lifetime has
 // elapsed."), while the caller iterates the returned slice outside the
 // lock (verifyAndDecrypt). Returning the bucket's own slice hands the
