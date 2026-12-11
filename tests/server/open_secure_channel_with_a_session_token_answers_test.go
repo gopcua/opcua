@@ -5,18 +5,15 @@
 // a sessionless client sends - is answered with an
 // OpenSecureChannelResponse, not dropped in silence.
 //
-// The clauses: OPC 10000-6 §6.7.4, OpenSecureChannel, on the request
-// header's AuthenticationToken: it should be null - "should", not
-// "shall" - and the Server does not use it for anything in this
-// service; OPC 10000-4 §7.33, RequestHeader, says the same for the
-// header the service carries it in. Both readings are taken from the
-// citation of the Part 6 and Part 4 tables and are not checkable in
-// this tree; the first author with the text in front of them should
-// confirm or correct them, the way README.md asks for its OPC 10000-3
-// §5.6.2 8.58 citation. The stimulus is measured behaviour, not
-// speculation: an open62541 v1.4 client that loses its TCP connection
-// and reconnects with its session still live sends the OpenSecureChannel
-// of the new connection with the session's token in its request header.
+// The clause: OPC 10000-6 §6.7.4, OpenSecureChannel: "The
+// AuthenticationToken in the RequestHeader shall be set to null." That
+// rule binds the client sending the request; the clause gives the
+// server no refusal for a token that breaks it, and the server does not
+// use the token for anything in this service. The stimulus is measured
+// behaviour, not speculation: an open62541 v1.4 client that loses its
+// TCP connection and reconnects with its session still live sends the
+// OpenSecureChannel of the new connection with the session's token in
+// its request header.
 // gopcua's server answered that OPN with nothing at all - it treated
 // the non-null token as a fatal error and abandoned the connection
 // without a byte in either direction - so the client sat in its OPN
@@ -52,8 +49,8 @@
 // holds the literal bytes of an OpenSecureChannelResponse it could
 // name. It asserts nothing about the session the token came from - the
 // row's token is the shape a session's would have, not a token the
-// server issued, because what the clause tolerates is any non-null
-// NodeId.
+// server issued, because the server does not look at the token in
+// this service.
 //
 // No reference stack's source has been read for this behaviour; the
 // open62541 v1.4 client's reconnect is the measurement the row's

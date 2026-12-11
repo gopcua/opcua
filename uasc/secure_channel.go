@@ -1057,11 +1057,11 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return ua.StatusBadProtocolVersionUnsupported
 	}
 
-	// The AuthenticationToken of an OpenSecureChannel request should
-	// be null (OPC 10000-6 §6.7.4), but a client that reconnects while
-	// its session is live may send the session's token instead, and
-	// the server does not use it for anything here, so any value is
-	// accepted.
+	// OPC 10000-6 §6.7.4: "The AuthenticationToken in the
+	// RequestHeader shall be set to null." A client that reconnects
+	// while its session is live may send the session's token anyway,
+	// but the server does not use the token in this service, so it
+	// accepts any value rather than refuse the channel.
 
 	s.cfg.Lifetime = req.RequestedLifetime
 	s.cfg.SecurityMode = req.SecurityMode
