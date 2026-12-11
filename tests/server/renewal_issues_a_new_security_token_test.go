@@ -11,8 +11,9 @@
 // its unique identifier (OPC 10000-6 §6.7.2.3: "A unique identifier for
 // the SecureChannel SecurityToken used to secure the Message. This
 // identifier is returned by the Server in an OpenSecureChannel response
-// Message."). OPC 10000-4 §5.5.2.1: "The Server shall return a new
-// SecurityToken which has the same SecureChannelId and a new TokenId."
+// Message."). OPC 10000-4 §5.6.2.2: a RENEW "creates a new SecurityToken
+// for an existing SecureChannel", and the tokenId is "A unique identifier
+// for a single SecurityToken within the channel."
 // OPC 10000-6 §6.7.3/§6.7.4: the old token stays valid after a renewal
 // until the first message secured with the new one, and for a 25 % of
 // the token lifetime grace window on top (the same window the client's
@@ -158,7 +159,7 @@ func TestRenewalIssuesANewSecurityToken(t *testing.T) {
 			}
 			for i := 1; i < len(o.channelIDs); i++ {
 				if o.channelIDs[i] != o.channelIDs[0] {
-					t.Errorf("the %s OPN answered with SecureChannelId %d, want %d: a renewed token keeps the channel's SecureChannelId (OPC 10000-4 §5.5.2.1)",
+					t.Errorf("the %s OPN answered with SecureChannelId %d, want %d: a renewed token keeps the channel's SecureChannelId (OPC 10000-4 §5.6.2.2)",
 						renewalStepName(i), o.channelIDs[i], o.channelIDs[0])
 				}
 			}

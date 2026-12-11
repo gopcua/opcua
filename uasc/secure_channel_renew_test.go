@@ -36,7 +36,7 @@ const (
 
 	// renewTestShortLifetime is the lifetime the grace-window test
 	// issues its first token with: the grace window that lifetime buys
-	// - 25 % on top of it, 1000 ms here (OPC 10000-4 §5.5.2.1) - is wide
+	// - 25 % on top of it, 1000 ms here (OPC 10000-4 §5.6.2.1) - is wide
 	// enough to assert a message under the expired token well inside it,
 	// while the token's instance is still dropped within the test's
 	// bound once the window closes.
@@ -203,7 +203,7 @@ func TestServerRenewIssuesNewSecurityToken_Part4_5622(t *testing.T) {
 // window OPC 10000-6 §6.7.4 gives the previous token: "the Server shall
 // continue to accept Messages secured with the old SecurityToken until that
 // SecurityToken expires", with the 25 % of the token lifetime the stack
-// grants an expired token on top (OPC 10000-4 §5.5.2.1, the same window the
+// grants an expired token on top (OPC 10000-4 §5.6.2.1, the same window the
 // client's scheduleExpiration keeps). It runs under Basic256Sha256 in mode
 // Sign, where a message under the old token verifies only against the old
 // instance's keys, so keeping those keys is what the row scores. It also
@@ -281,7 +281,7 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 
 	// The first token is issued with a lifetime whose grace window -
 	// the 25 % of the token lifetime an expired token is granted on
-	// top (OPC 10000-4 §5.5.2.1) - closes within the test's bound.
+	// top (OPC 10000-4 §5.6.2.1) - closes within the test's bound.
 	lifetime := time.Duration(renewTestShortLifetime) * time.Millisecond
 	grace := lifetime / 4
 
@@ -335,7 +335,7 @@ func TestServerRenewKeepsPreviousTokenForGraceWindow_Part6_674(t *testing.T) {
 }
 
 // TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521 pins the
-// client half of the token renewal: OPC 10000-4 §5.5.2.1 - "Clients should
+// client half of the token renewal: OPC 10000-4 §5.6.2.1 - "Clients should
 // request a new SecurityToken after 75 % of its lifetime has elapsed" -
 // and the renewal timer must keep that instant whole, fraction included.
 // A whole-second deadline rounds every lifetime below ~1.33 s down to zero,
@@ -424,7 +424,7 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 	// deadline sends the RENEW here at once.
 	require.NoError(t, serverTCP.SetReadDeadline(time.Now().Add(7*renewTestClientLifetime/10)))
 	_, err = serverTCP.Read(make([]byte, 1))
-	require.Error(t, err, "the client sent something before 75 % of the token's lifetime had passed (OPC 10000-4 §5.5.2.1)")
+	require.Error(t, err, "the client sent something before 75 % of the token's lifetime had passed (OPC 10000-4 §5.6.2.1)")
 	var netErr net.Error
 	require.ErrorAs(t, err, &netErr, "reading past the deadline must report a network error")
 	require.True(t, netErr.Timeout(), "the wire went quiet for the wrong reason: %v", err)
@@ -447,8 +447,8 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 	require.NoError(t, err, "decode the RENEW's service")
 	req, ok := svc.(*ua.OpenSecureChannelRequest)
 	require.True(t, ok, "the OPN decoded as %T, want an OpenSecureChannel request", svc)
-	require.Equal(t, ua.SecurityTokenRequestTypeRenew, req.RequestType, "the client asked for %v, want a token RENEW (OPC 10000-4 §5.5.2.1)", req.RequestType)
-	require.GreaterOrEqual(t, time.Since(issuedAt), 3*renewTestClientLifetime/4, "the client renewed before 75 % of the token's lifetime had passed (OPC 10000-4 §5.5.2.1)")
+	require.Equal(t, ua.SecurityTokenRequestTypeRenew, req.RequestType, "the client asked for %v, want a token RENEW (OPC 10000-4 §5.6.2.1)", req.RequestType)
+	require.GreaterOrEqual(t, time.Since(issuedAt), 3*renewTestClientLifetime/4, "the client renewed before 75 % of the token's lifetime had passed (OPC 10000-4 §5.6.2.1)")
 }
 
 // renewTestCertPair mints the server's and the client's in-memory key and
