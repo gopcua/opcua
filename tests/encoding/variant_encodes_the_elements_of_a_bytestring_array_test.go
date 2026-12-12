@@ -40,14 +40,15 @@
 // same literal bytes, written out below, so the packet - not gopcua's
 // own decode half - is the yardstick. What it deliberately does not
 // assert: the Go value the decoder produced - the unit table in
-// ua/variant_test.go holds that; that ua.NewVariant builds these values
-// - it rejects an array whose ByteString elements differ in length or
-// contain a nil, so the packets here come off the wire, which is how a
-// client meets such a value; and multi-dimensional arrays, which the
-// same unit table covers. The scalar control pins the other edge of the
-// fix this row rides on: a scalar []byte must keep encoding as one
-// ByteString rather than come apart into an array of Bytes, which is the
-// fix a regression to the other side of this defect's coin would make.
+// ua/variant_test.go holds that for the shapes it covers; that
+// ua.NewVariant builds these values - it rejects an array whose
+// ByteString elements differ in length (a nil among non-empty elements
+// is one such case), so the packets here come off the wire, which is how
+// a client meets such a value; and multi-dimensional arrays, which the
+// same unit table covers. The scalar control guards the other half of
+// the fix: a scalar []byte must still encode as one ByteString, not come
+// apart into an array of Byte values, which is what an encoder that
+// treated no ByteString as scalar would write.
 //
 // The byte sequences asserted here were checked against two reference
 // stacks' encoders, both of which write them for these values:
@@ -75,9 +76,6 @@ import (
 )
 
 func TestVariantEncodesTheElementsOfAByteStringArray(t *testing.T) {
-	// gopcua did not do this until the fix to Variant.encode that landed
-	// with this row; it passes since.
-
 	// mask 0x8f is ByteString | array values, and the four bytes behind
 	// it are the array length §5.2.2.16 defines. Each packet's bytes are
 	// both the input and the expected output, so nothing here measures

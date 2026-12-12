@@ -620,6 +620,7 @@ func TestVariantEncodeUnsupportedValue(t *testing.T) {
 	v := &Variant{mask: byte(TypeIDString), value: 42}
 	_, err := v.Encode()
 	require.Error(t, err, "expected an error for a value that cannot be encoded")
+	require.EqualError(t, err, "opcua: invalid variant value type int")
 }
 
 func TestMustVariant(t *testing.T) {
