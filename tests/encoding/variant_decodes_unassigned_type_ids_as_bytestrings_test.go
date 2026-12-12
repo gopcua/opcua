@@ -16,25 +16,23 @@
 // rather than the id on the wire, so re-encoding it uses the id an encoder
 // is allowed to use and never writes 26 through 31.
 // This row requires that choice - the value the packet carried, kept, and
-// re-encoded under 15 - rather than leaving it open, because a decoder that
-// kept the wire id and an encoder that copied it would hand back bytes the
-// clause forbids an encoder to write, and a round trip would be the easier
-// for hiding it.
+// re-encoded under 15 - rather than leaving it open: a decoder and an
+// encoder that both kept the wire id would pass a round-trip test while
+// still writing an id the clause forbids, so this row compares the
+// re-encoded bytes to a literal ByteString packet instead.
 //
-// The neighbouring rows are
-// variant_rejects_an_array_length_that_is_not_a_count_test.go, which is the
-// array-length field of the same structure, and
+// The other Variant rows in this directory are
+// variant_rejects_an_array_length_that_is_not_a_count_test.go, which covers
+// the array-length field of the same structure,
 // variant_rejects_dimensions_inconsistent_with_the_array_length_test.go,
-// which is the relation between the dimensions and that length; this row is
-// the type-id field of the encoding mask, and its array probes travel the
-// fields those two rows keep honest. The three are neighbours of each other
-// and of nothing else in this directory but
-// variant_rejects_more_dimensions_than_the_message_can_hold_test.go,
-// which is the remaining Variant row here: the datetime rows read §5.2.2.5
-// and the three nil-value rows,
+// which covers the relation between the dimensions and that length, and
+// variant_rejects_more_dimensions_than_the_message_can_hold_test.go. This
+// row covers the type-id field of the encoding mask, and its array probe
+// exercises the array-length and dimension fields those rows cover. The
+// datetime rows read §5.2.2.5 and the three nil-value rows,
 // reference_description_with_nil_fields_encodes_test.go among them, read
-// §5.1.2 Table 1 - clauses about other types. gopcua did not do any of this
-// until the change that carries this row; it passes since.
+// §5.1.2 Table 1 - clauses about other types. This behaviour arrived with
+// this change; before it, gopcua rejected these ids.
 //
 // The row runs against the shared helpers, with no scripted server in this
 // package: every decode goes through decodeVariantRecovering and the
@@ -51,9 +49,10 @@
 // probe's Variant is then re-encoded and the bytes compared to the literal
 // ByteString packet: the row does not take gopcua's own encoding as a
 // yardstick anywhere, so a decoder and encoder that agreed on the wire id 26
-// could not pass it. The array probe is decoded but not re-encoded: a decoded
-// array of ByteStrings currently re-encodes without its elements, a separate
-// bug on main that will be fixed in its own change. The row also decodes ids
+// could not pass it. The array probe is decoded but not re-encoded:
+// re-encoding a decoded array of ByteStrings writes the array length and
+// the dimensions but none of the elements - a pre-existing encoder bug
+// that this change does not fix. The row also decodes ids
 // 32 and 63 and requires an error, not a panic; it deliberately does not
 // require a particular status for them - gopcua calls the packet invalid,
 // the clause names no error for it, and the detail line reports what the
@@ -62,7 +61,7 @@
 //
 // No reference stack was read for this row; the packets and the re-encoded
 // bytes are written out in this file, from §5.2.2.16's own rule and the
-// ByteString encoding §5.2.2.17 defines for the values.
+// ByteString encoding §5.2.2.7 defines for the values.
 
 package encoding
 
