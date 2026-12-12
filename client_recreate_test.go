@@ -115,46 +115,20 @@ func TestRecreatePublishTimeout(t *testing.T) {
 		c.publishTimeout(), sub.publishTimeout())
 }
 
-// blockingRecreateResponder answers the DeleteSubscriptions, CreateSubscription
-// and CreateMonitoredItems requests recreateSubscription sends, assigning the
-// replacement subscription the revised counts a real server sends back. On the
-// CreateSubscription request it closes parked and holds the answer back until
-// release is closed, which parks the recreate right before recreate_create
-// writes the subscription's fields and hands the test the moment that write
-// happens.
+// blockingRecreateResponder answers the requests recreateSubscription sends
+// through recreateResponderWithCounts, assigning the replacement subscription
+// the revised counts a real server sends back. On the CreateSubscription
+// request it closes parked and holds the answer back until release is closed,
+// which parks the recreate right before recreate_create writes the
+// subscription's fields and hands the test the moment that write happens.
 func blockingRecreateResponder(newSubID uint32, parked, release chan struct{}) func(ua.Request, func(ua.Response) error) error {
+	answer := recreateResponderWithCounts(newSubID, 200, 1000, 10, ua.StatusOK)
 	return func(req ua.Request, h func(ua.Response) error) error {
-		switch req := req.(type) {
-		case *ua.DeleteSubscriptionsRequest:
-			return h(&ua.DeleteSubscriptionsResponse{
-				ResponseHeader: &ua.ResponseHeader{},
-				Results:        []ua.StatusCode{ua.StatusOK},
-			})
-
-		case *ua.CreateSubscriptionRequest:
+		if _, ok := req.(*ua.CreateSubscriptionRequest); ok {
 			close(parked)
 			<-release
-			return h(&ua.CreateSubscriptionResponse{
-				ResponseHeader:            &ua.ResponseHeader{},
-				SubscriptionID:            newSubID,
-				RevisedPublishingInterval: 200, // ms
-				RevisedLifetimeCount:      1000,
-				RevisedMaxKeepAliveCount:  10,
-			})
-
-		case *ua.CreateMonitoredItemsRequest:
-			res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
-			for i := range req.ItemsToCreate {
-				res.Results = append(res.Results, &ua.MonitoredItemCreateResult{
-					StatusCode:      ua.StatusOK,
-					MonitoredItemID: uint32(i + 1),
-				})
-			}
-			return h(res)
-
-		default:
-			return ua.StatusBadServiceUnsupported
 		}
+		return answer(req, h)
 	}
 }
 
@@ -193,9 +167,9 @@ func dataNotification(seq uint32) *ua.NotificationMessage {
 // A report is a "WARNING: DATA RACE" pairing the write at
 // (*Subscription).recreate_create (subscription.go, on s.SubscriptionID)
 // with the read at (*Client).notifySubscription (client_sub.go, on
-// sub.SubscriptionID). Writes to sub.lastSeq and sub.nextSeq from the same
-// recreate may be reported too (sendRepublishRequests touches them as well);
-// that is the same defect, not a second one.
+// sub.SubscriptionID). The test guards that pair alone: nothing in it reads
+// sub.lastSeq or sub.nextSeq, so the sequence-number half of the fix is
+// covered by the locking in sendRepublishRequests, not by this test.
 func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 	c, err := NewClient("opc.tcp://example.com:4840")
 	require.NoError(t, err)
@@ -216,9 +190,9 @@ func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 	defer cancel()
 
 	// Goroutine A is the reconnect state machine: the restoreSubscriptions
-	// step, which on this client republishes nothing (it has no session, so
-	// the republish fails at once) and recreates the subscription, which is
-	// the write the race is about.
+	// step, which here has nothing to republish (the test passes only ids
+	// to recreate) and recreates the subscription, which is the write the
+	// race is about.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -247,8 +221,14 @@ func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 	}()
 
 	// Park the recreate right before the SubscriptionID write, then release
-	// it: the write lands while the reader is in flight.
-	<-parked
+	// it: the write lands while the reader is in flight. If the recreate
+	// finishes without ever sending a CreateSubscription request, fail
+	// instead of waiting out the package timeout.
+	select {
+	case <-parked:
+	case <-done:
+		t.Fatal("the recreate finished without sending a CreateSubscription request")
+	}
 	close(release)
 
 	<-done
