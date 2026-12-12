@@ -534,6 +534,12 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			if uint32(len(b)) > s.maxMessageSize() {
 				msg.Err = errors.Errorf("message too large: %d > %d", uint32(len(b)), s.maxMessageSize())
+				// An OPN the channel never opened is refused here as
+				// anywhere: answer it (see answerFailedOpen), or the peer
+				// waits on a connection the server has abandoned.
+				if hdr.MessageType == MessageTypeOpenSecureChannel {
+					s.answerFailedOpen(msg.Err)
+				}
 				return msg
 			}
 
@@ -550,6 +556,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			_, body, err := ua.DecodeService(b)
 			if err != nil {
 				msg.Err = err
+				// An OPN whose chunk was valid but whose body is not
+				// decodable is a refusal like readChunk's own failures:
+				// answer it (see answerFailedOpen, which stays silent for
+				// a channel that already opened), or the peer waits on a
+				// connection the server has abandoned.
+				if hdr.MessageType == MessageTypeOpenSecureChannel {
+					s.answerFailedOpen(err)
+				}
 				return msg
 			}
 
