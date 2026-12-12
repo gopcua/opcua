@@ -41,6 +41,33 @@ func TestMessageBodyIsChannelError(t *testing.T) {
 	}
 }
 
+// The dispatcher fails every request in flight only for an error that
+// names no request. The transport Error message carries no request id,
+// so its error does. A ServiceFault carries the request id of the one
+// request it answers (OPC 10000-4 §7.34), so it does not — and neither
+// does any other error tied to a request id, such as a message abort.
+func TestMessageBodyIsTransportError(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  MessageBody
+		want bool
+	}{
+		{"UACP Error status, no request id", MessageBody{Err: ua.StatusBadSecurityChecksFailed}, true},
+		{"connection error, no request id", MessageBody{Err: errors.New("read: connection reset by peer")}, true},
+		{"decoding error, no request id", MessageBody{Err: ua.StatusBadDecodingError}, true},
+		{"service fault for request 42", MessageBody{RequestID: 42, Err: ua.StatusBadTooManyOperations, serviceFault: true}, false},
+		{"service fault with no request id", MessageBody{Err: ua.StatusBadTooManyOperations, serviceFault: true}, false},
+		{"abort for request 42", MessageBody{RequestID: 42, Err: ua.StatusBadTimeout}, false},
+		{"decoding error for request 42", MessageBody{RequestID: 42, Err: errors.New("too many chunks: 3 > 2")}, false},
+		{"response without an error", MessageBody{RequestID: 42}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, c.msg.isTransportError())
+		})
+	}
+}
+
 func TestChannelLost(t *testing.T) {
 	for _, code := range []ua.StatusCode{
 		ua.StatusBadSecureChannelIDInvalid,

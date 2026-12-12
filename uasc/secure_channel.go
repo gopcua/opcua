@@ -101,6 +101,17 @@ func channelLost(code ua.StatusCode) bool {
 	return false
 }
 
+// isTransportError reports whether Err is an error that names no request:
+// the transport Error message carries no request id, and a request id is
+// never zero (see nextRequestID), so an error with no id concerns every
+// request in flight. A ServiceFault is not one: it is returned instead of
+// the response of the single request that drew it (OPC 10000-4 §7.34), so a
+// late fault for a request the client has given up on concerns no request
+// still waiting.
+func (b MessageBody) isTransportError() bool {
+	return b.Err != nil && !b.serviceFault && b.RequestID == 0
+}
+
 // isChannelError reports whether Err should reach the client's monitor:
 // every transport and decoding error does, and a service fault only when
 // its status names the channel or the session as gone.
@@ -381,11 +392,15 @@ func (s *SecureChannel) dispatcher() {
 			ch, ok := s.popHandler(msg.RequestID)
 
 			if !ok {
-				// An Error message carries no request id, so no handler
-				// matches it. Fail the requests in flight instead of
-				// dropping it, or they wait until the socket closes.
-				if msg.Err != nil {
-					debug.Printf("uasc %d/%d: no handler for error, failing requests in flight: %v",
+				// The transport Error message carries no request id, so no
+				// handler matches it. Fail the requests in flight instead of
+				// dropping it, or they wait until the socket closes. Only an
+				// error that names no request qualifies: a ServiceFault is the
+				// answer to the one request that drew it (OPC 10000-4 §7.34),
+				// so a late answer to a request the client has given up on,
+				// fault or not, is dropped.
+				if msg.isTransportError() {
+					debug.Printf("uasc %d/%d: no handler for transport error, failing requests in flight: %v",
 						s.c.ID(), msg.RequestID, msg.Err)
 					s.failPending(msg.Err)
 					continue
