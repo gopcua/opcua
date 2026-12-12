@@ -108,29 +108,16 @@ func NewFolderNode(nodeID *ua.NodeID, name string) *Node {
 
 func NewVariableNode(nodeID *ua.NodeID, name string, value any) *Node {
 	//eoid := ua.NewNumericExpandedNodeID(nodeID.Namespace(), nodeID.IntID())
-	vf, ok := value.(func() *ua.DataValue)
-	if !ok {
-		typedef := ua.NewNumericExpandedNodeID(0, id.VariableNode)
-		n := NewNode(
-			nodeID,
-			map[ua.AttributeID]*ua.DataValue{
-				ua.AttributeIDNodeClass:     DataValueFromValue(uint32(ua.NodeClassVariable)),
-				ua.AttributeIDBrowseName:    DataValueFromValue(attrs.BrowseName(name)),
-				ua.AttributeIDDisplayName:   DataValueFromValue(attrs.DisplayName(name, name)),
-				ua.AttributeIDDescription:   DataValueFromValue(attrs.DisplayName(name, name)),
-				ua.AttributeIDDataType:      DataValueFromValue(typedef),
-				ua.AttributeIDEventNotifier: DataValueFromValue(int16(0)),
-			},
-			[]*ua.ReferenceDescription{},
-			func() *ua.DataValue {
-				return DataValueFromValue(value)
-			},
-		)
-		dvFunc, ok := value.(ValueFunc)
-		if ok {
-			n.val = dvFunc
+	var vf ValueFunc
+	switch v := value.(type) {
+	case ValueFunc:
+		vf = v
+	case func() *ua.DataValue:
+		vf = v
+	default:
+		vf = func() *ua.DataValue {
+			return DataValueFromValue(value)
 		}
-		return n
 	}
 	typedef := ua.NewNumericExpandedNodeID(0, id.VariableNode)
 	n := NewNode(
