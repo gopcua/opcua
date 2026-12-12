@@ -101,6 +101,11 @@ func (s *Subscription) delete(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return err
+	case res == nil:
+		return errors.New("delete subscriptions returned no response")
+	// Part 4, 5.13.8.2: one result per requested subscription ID.
+	case len(res.Results) != len(req.SubscriptionIDs):
+		return errors.Errorf("delete subscriptions returned %d results for %d subscriptions", len(res.Results), len(req.SubscriptionIDs))
 	case res.Results[0] == ua.StatusOK:
 		s.itemsMu.Lock()
 		s.items = make(map[uint32]*monitoredItem)
