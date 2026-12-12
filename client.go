@@ -439,8 +439,15 @@ func (c *Client) monitor(ctx context.Context) {
 						// todo(fs): down.
 						//
 						// https://github.com/gopcua/opcua/pull/470
+						//
+						// Capture the channel before closing the
+						// connection: after the close its dispatcher
+						// spins on the dead fd until sc.Close() stops
+						// it, and a channel swapped in the meantime
+						// must still be closed, not leaked.
+						sc := c.SecureChannel()
 						c.conn().Close()
-						if sc := c.SecureChannel(); sc != nil {
+						if sc != nil {
 							sc.Close()
 							c.setSecureChannel(nil)
 						}
@@ -669,6 +676,11 @@ func (c *Client) Dial(ctx context.Context) error {
 
 	if err := sc.Open(ctx); err != nil {
 		c.conn().Close()
+		// Open started the dispatcher; close the channel it runs on or
+		// it outlives this failed attempt and spins on the connection we
+		// just closed. Close is once-only; its CloseSecureChannel send
+		// fails harmlessly on the closed connection.
+		sc.Close()
 		return err
 	}
 	c.setSecureChannel(sc)
@@ -688,6 +700,8 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.mcancel != nil {
 		c.mcancel()
 	}
+	// Capture the channel before closing anything so that a channel a
+	// racing reconnect just installed is still closed and not leaked.
 	if sc := c.SecureChannel(); sc != nil {
 		sc.Close()
 		c.setSecureChannel(nil)

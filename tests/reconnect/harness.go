@@ -48,6 +48,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -149,6 +150,16 @@ type recorder struct {
 	// delivery the drop caused. A connection accepted before dropAt is not a
 	// reconnection attempt.
 	dropAt time.Time
+
+	// hungUp is how many connections the run held silent that the client
+	// has since ended itself, counted by holdSilent's discard read ending
+	// while the run is still going. A connection the run holds silent is
+	// answered nothing, so while the run goes on the only end it can meet
+	// is the client's own, and the client closes an attempt's connection
+	// when its open runs out the request timeout and the attempt is
+	// abandoned. The run ending closes the connection from the server's
+	// side instead and does not count.
+	hungUp int
 
 	lastSeq        uint32   // highest notification sequence created so far
 	seqAtDrop      uint32   // lastSeq when the drop was applied
@@ -436,6 +447,48 @@ func (o *recorder) seqCreatedAtDrop() uint32 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.seqAtDrop
+}
+
+// acceptsAfterDrop is how many connections the server has accepted since the
+// drop was commanded, counting a run that is still going the way a scenario
+// watching its own stream polls publishCount. It reads the line recorder.dropAt
+// draws -- "a connection accepted before dropAt is not a reconnection
+// attempt" -- so this and the frozen record's AcceptedAt count the same
+// accepts, and while no drop has started it is zero: no accept is after a
+// drop that has not happened.
+func (o *recorder) acceptsAfterDrop() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.dropStarted {
+		return 0
+	}
+	n := 0
+	for _, a := range o.accepts {
+		if a.After(o.dropAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// recordSilentHangup is holdSilent's one mutation: the client ended a
+// connection the run was holding silent.
+func (o *recorder) recordSilentHangup() {
+	o.mu.Lock()
+	o.hungUp++
+	o.mu.Unlock()
+}
+
+// silentHangups is how many connections the run held silent that the client
+// has since ended itself. While the run is going, that is the wire's own
+// record of an open that ran out its request timeout -- the server holds
+// the connection open and answers nothing, so nothing but the client's
+// abandoned attempt can end it -- and a scenario watching its own run polls
+// it to see a timeout happen.
+func (o *recorder) silentHangups() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hungUp
 }
 
 func (o *recorder) isActivated(connID int) bool {
@@ -1104,6 +1157,13 @@ func (s *server) acceptLoop(ctx context.Context) {
 			continue
 		}
 		s.rec.recordConn()
+		// The silence is armed by the drop having started, the same line
+		// RefuseAfterDrop reads below, so a redial the instant the client
+		// sees the reset already meets it.
+		if s.opts.SilentAfterDrop && s.rec.isDropStarted() {
+			go s.holdSilent(ctx, c)
+			continue
+		}
 		// The Hello/Acknowledge handshake is already done, so closing here
 		// fails the client's OpenSecureChannel.
 		if s.opts.RefuseAfterDrop && s.rec.isDropStarted() {
@@ -1115,6 +1175,34 @@ func (s *server) acceptLoop(ctx context.Context) {
 		s.conns[connID] = c
 		s.mu.Unlock()
 		go s.serve(ctx, connID, c)
+	}
+}
+
+// holdSilent holds a connection the run has gone silent on: it reads and
+// discards everything the client sends and answers nothing, for as long as
+// the run goes on. The read is the hold -- the connection stays open and the
+// client's writes are consumed, so the only end it can meet is one of the two
+// ends choosing it, and the hold names which. The client hanging up is
+// recorded, because while the run is going the server has answered nothing
+// and the client has closed the connection itself, its open having run out
+// the request timeout; the run ending is the scenario's own close and
+// records nothing.
+func (s *server) holdSilent(ctx context.Context, c *uacp.Conn) {
+	defer c.Close() // releases the discard read when the run ends
+	hungUp := make(chan struct{})
+	go func() {
+		defer close(hungUp)
+		buf := make([]byte, 4096)
+		for {
+			if _, err := c.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-hungUp:
+		s.rec.recordSilentHangup()
+	case <-ctx.Done():
 	}
 }
 
@@ -1646,6 +1734,29 @@ type runOptions struct {
 	// answers one per publishing cycle, and would otherwise flood its own
 	// request log the way the publishPacing comment describes.
 	AnswersPublishesAtOnce bool
+	// SilentAfterDrop makes the server go silent once the drop has started:
+	// every connection it accepts from then on completes the
+	// Hello/Acknowledge handshake and is then held open with no answer,
+	// reading and discarding everything the client sends, so the client's
+	// OpenSecureChannel runs out its request timeout against a connection
+	// that is alive on the server's side. The hold is a silence and not a
+	// close because a close is a different test: a connection the server
+	// closes hands the client io.EOF and the client tears the channel down
+	// itself, which is RefuseAfterDrop's server; a connection the server
+	// holds leaves the channel's fate to the client alone, and that is the
+	// behaviour the rows that own this option score.
+	//
+	// NOT-TESTED.md names the capability in its table -- "a run that goes
+	// silent without closing the transport" -- and the behaviour that table
+	// row blocks stays blocked even with this option, for the reason the
+	// same file's keep-alive paragraph gives: that row needs a stream that
+	// stalls while the subscription's own connection is live, and readings
+	// that are not anchored on DropAt and DropConn, while this silence arms
+	// only after a drop -- so it is a reconnect attempt's open that meets
+	// it, never a held Publish. It cannot be combined with RefuseAfterDrop,
+	// which ends every post-drop connection at once while this holds each
+	// one open.
+	SilentAfterDrop bool
 	// ReconnectInterval is the client's wait between reconnection attempts;
 	// zero means 100ms.
 	ReconnectInterval time.Duration
@@ -1681,6 +1792,12 @@ func runScenario(opts runOptions) runRecord {
 			"acknowledge nothing, and RejectsFirstAck answers the acknowledgements after the first " +
 			"with Good, which tells it the opposite, so the server would have been telling the " +
 			"client two different things"
+		return out
+	}
+	if opts.SilentAfterDrop && opts.RefuseAfterDrop {
+		out.HarnessErr = "SilentAfterDrop holds every connection accepted after the drop open " +
+			"and answers nothing, and RefuseAfterDrop closes each at once, so the server would " +
+			"have been telling the client two different things"
 		return out
 	}
 	if opts.Settle == 0 {
@@ -1822,4 +1939,95 @@ func waitOn(reason string, ok func() bool) string {
 		}
 	}
 	return ""
+}
+
+// The silent-dial rows -- open_times_out_is_torn_down_test.go and
+// retrying_against_a_silent_server_accumulates_nothing_test.go -- score
+// what a wire record cannot carry: a channel whose open never completed
+// leaves no request on the log, and the goroutine it leaves behind is the
+// whole behaviour. Their witness is here, and the two rows share it.
+const (
+	// silentRequestTimeout is the RequestTimeout the silent-dial rows give
+	// the client they score. It is how long an open against the post-drop
+	// silence takes to fail, so it sets the pace of both rows' runs: one
+	// timeout per attempt, and a reconnect interval shorter than it
+	// between attempts.
+	silentRequestTimeout = 1 * time.Second
+
+	// teardownGrace is how long a secure channel dispatcher that is on its
+	// way out may take to be gone, once the client that started it has been
+	// closed. It is the bound the silent-dial rows score their teardown
+	// within; a dispatcher still running past it has outlived every
+	// teardown the client owes, which is the leak.
+	teardownGrace = 5 * time.Second
+
+	// dispatcherStackMark identifies a secure channel dispatcher goroutine
+	// in a stack dump. The module path prefix may vary; the
+	// package-qualified function name does not.
+	dispatcherStackMark = "uasc.(*SecureChannel).dispatcher("
+)
+
+// dispatcherCount returns how many secure channel dispatcher goroutines are
+// running and the stack dump it counted them in. The witness counts
+// goroutines, never CPU: a leaked dispatcher spins and burns a core, but a
+// core is the machine's to account for and a goroutine is the client's own
+// resource, alive or gone.
+func dispatcherCount() (n int, dump string) {
+	buf := make([]byte, 1<<20)
+	for {
+		written := runtime.Stack(buf, true)
+		if written < len(buf) {
+			dump := string(buf[:written])
+			return strings.Count(dump, dispatcherStackMark), dump
+		}
+		buf = make([]byte, 2*len(buf)) // the dump did not fit: grow and retry
+	}
+}
+
+// dispatcherBlock returns the first whole goroutine stack of dump that is
+// running a secure channel dispatcher, the one a failure reports as its
+// evidence. It returns the empty string when there is none.
+func dispatcherBlock(dump string) string {
+	at := strings.Index(dump, dispatcherStackMark)
+	if at < 0 {
+		return ""
+	}
+	// The dump runs whole goroutine blocks together, "goroutine N ..."
+	// separated by a blank line, so the block the dispatcher is in runs from
+	// the goroutine header above the mark to the next one below it.
+	start := strings.LastIndex(dump[:at], "\ngoroutine ")
+	if start < 0 {
+		start = 0 // the dispatcher is in the dump's first block
+	} else {
+		start++
+	}
+	if end := strings.Index(dump[start:], "\n\ngoroutine "); end >= 0 {
+		return dump[start : start+end]
+	}
+	return dump[start:]
+}
+
+// dispatchersSettle waits for the count of secure channel dispatcher
+// goroutines to come back down to baseline and reports how many are still
+// above it once grace has passed. It is the scored bound of the two
+// silent-dial rows and not a liveness gate, which is why it is not waitOn:
+// waitOn's deadline is the suite's own ten seconds for a stream to come
+// live, while grace is the row's own name for how long a teardown may take.
+// The rows count against a baseline of their own run rather than against
+// zero, because a dispatcher some earlier test leaked is alive in the count
+// the whole run through and is none of this run's to answer for. The dump
+// comes back with the count so the failure that reports it can show one
+// dispatcher whole.
+func dispatchersSettle(baseline int, grace time.Duration) (left int, dump string) {
+	deadline := time.Now().Add(grace)
+	for {
+		now, d := dispatcherCount()
+		if now <= baseline {
+			return 0, ""
+		}
+		if time.Now().After(deadline) {
+			return now - baseline, d
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
