@@ -107,10 +107,10 @@ import (
 
 const (
 	// renewalTokenLifetime is the token lifetime the row's scripted
-	// client asks for, in milliseconds. The expiration timer the server
-	// schedules truncates to whole seconds (uasc/secure_channel.go,
-	// scheduleExpiration), so the tokens live 75s - far beyond the
-	// row's run, with both grace windows open the whole time.
+	// client asks for, in milliseconds. The tokens live 75s including
+	// their grace window (scheduleExpiration drops an instance at
+	// 125 % of its lifetime) - far beyond the row's run, so both
+	// grace windows stay open the whole time.
 	renewalTokenLifetime = uint32(60000)
 
 	// renewalResponseBound bounds each chunk the scripted client waits
@@ -138,7 +138,7 @@ func TestRenewalIssuesANewSecurityToken(t *testing.T) {
 
 	for _, arm := range arms {
 		t.Run(arm.name, func(t *testing.T) {
-			o, teardown := runRenewalArm(arm.name, arm.policy, arm.mode, arm.secure)
+			o, teardown := runRenewalArm(arm.policy, arm.mode, arm.secure)
 			defer teardown()
 			if o.setupWhy != "" {
 				if o.setupFromGopcua {
@@ -221,7 +221,7 @@ type renewalOutcome struct {
 // and the row turns a non-empty reason into the failure or the
 // decline. A stage that fails leaves the harness partly up: teardown
 // is non-nil for whatever came up, and the row still owns calling it.
-func runRenewalArm(name, policy string, mode ua.MessageSecurityMode, secure bool) (o renewalOutcome, teardown func()) {
+func runRenewalArm(policy string, mode ua.MessageSecurityMode, secure bool) (o renewalOutcome, teardown func()) {
 	o = renewalOutcome{
 		tokenIDs:   []uint32{},
 		channelIDs: []uint32{},

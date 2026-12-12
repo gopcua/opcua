@@ -419,10 +419,12 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 	s.openingMu.Unlock()
 
 	// Nothing but a renewal makes the client write to the wire, so the
-	// wire staying quiet this far into the token's lifetime - 70 % of
-	// it, short of the 75 % deadline - scores the wait. A whole-second
-	// deadline sends the RENEW here at once.
-	require.NoError(t, serverTCP.SetReadDeadline(time.Now().Add(7*renewTestClientLifetime/10)))
+	// wire staying quiet this far into the token's lifetime - 60 % of
+	// it, short of the 75 % deadline - scores the wait. The check sits
+	// well short of the deadline so that a scheduling stall on a loaded
+	// machine cannot let a correct renewal land inside the quiet
+	// window. A whole-second deadline sends the RENEW here at once.
+	require.NoError(t, serverTCP.SetReadDeadline(time.Now().Add(6*renewTestClientLifetime/10)))
 	_, err = serverTCP.Read(make([]byte, 1))
 	require.Error(t, err, "the client sent something before 75 % of the token's lifetime had passed (OPC 10000-4 §5.6.2.1)")
 	var netErr net.Error

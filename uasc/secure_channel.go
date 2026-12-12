@@ -240,8 +240,9 @@ type SecureChannel struct {
 	// every RENEW takes the next value, since a RENEW issues a new
 	// SecurityToken whose TokenId no other token of the channel may
 	// carry (OPC 10000-4 §5.6.2.2, OPC 10000-6 §6.7.2.3). Only the
-	// dispatcher goroutine, which handles every OpenSecureChannel
-	// request, reads and writes it.
+	// goroutine that reads the connection and handles every
+	// OpenSecureChannel request reads and writes it, so it needs no
+	// lock.
 	securityTokenID uint32
 
 	// errorCh receive dispatcher errors
