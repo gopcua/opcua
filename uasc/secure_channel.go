@@ -955,9 +955,7 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 	debug.Printf("sc.handleOpenSecureChannelResponse")
 
 	// A RENEW is for the existing SecureChannel (OPC 10000-4 §5.6.2),
-	// so the response carries its ChannelID; one that names another
-	// channel is refused with ua.StatusBadSecureChannelIDInvalid: "The
-	// specified secure channel is no longer valid."
+	// so the response carries its own ChannelID.
 	if requestType == ua.SecurityTokenRequestTypeRenew && resp.SecurityToken.ChannelID != instance.secureChannelID {
 		return errors.Errorf(
 			"sechan: renewal of SecureChannelID=%d answered with ChannelID=%d: %w",

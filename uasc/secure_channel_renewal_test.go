@@ -19,11 +19,8 @@ import (
 // response therefore carries the open channel's id, and one that carries
 // another id is refused with an error that wraps
 // Bad_SecureChannelIdInvalid, the status for a SecureChannelId that is
-// not the channel's. Accepted instead, such an answer would file the
-// renewed instance under a bucket no arriving chunk is ever looked up
-// in, and the channel would run on its old token until that token
-// expired and every chunk after it failed the lookup, with no message
-// pointing at the server.
+// not the channel's. Accepting such an answer would silently break
+// the channel once the old token expires.
 func TestRenewRefusesAChangedChannelID_Part4_562(t *testing.T) {
 	t.Run("renewal answered with the same channel id succeeds", func(t *testing.T) {
 		s, peer := newRenewalTestChannel(t)
@@ -57,8 +54,9 @@ func TestRenewRefusesAChangedChannelID_Part4_562(t *testing.T) {
 
 // newRenewalTestChannel returns a client SecureChannel with one active
 // token on channel 1, and a peer that answers the client's OpenSecureChannel
-// requests. Each test builds a fresh channel, so the request ids and the
-// sequence numbers start where the construction leaves them.
+// requests. Each test builds a fresh channel, so its request-id and
+// sequence-number counters start from their construction-time seeds
+// and nothing leaks between the two subtests.
 func newRenewalTestChannel(t *testing.T) (*SecureChannel, *renewalPeer) {
 	t.Helper()
 
