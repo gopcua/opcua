@@ -1,7 +1,5 @@
 package opcua
 
-// A regression test for the publish timeout after a reconnect recreates a subscription; see TestRecreatePublishTimeout.
-
 import (
 	"context"
 	"testing"
@@ -51,28 +49,34 @@ func recreateResponderWithCounts(newSubID uint32, revisedPublishingInterval floa
 	}
 }
 
-// TestRecreatePublishTimeout shows the defect: after a reconnect recreates a
-// subscription, the client's publish timeout is stuck at uasc.MaxTimeout
-// instead of the subscription's own keep-alive interval. recreateSubscription
-// forgets the old subscription, registers the replacement and restores its
-// monitored items; forgetSubscription recomputes the timeout at the moment
+// TestRecreatePublishTimeout is the regression test for a defect: after a
+// reconnect recreated a subscription, the client's publish timeout was
+// stuck at uasc.MaxTimeout instead of the subscription's own keep-alive
+// interval. recreateSubscription forgets the old subscription, registers
+// the replacement and restores its monitored items;
+// forgetSubscription_NeedsSubMuxLock recomputes the timeout at the moment
 // c.subs is empty -- the only subscription was just deleted -- so the
-// ceiling is what it computes, and registerSubscription recomputes nothing,
-// unlike Subscribe, which runs updatePublishTimeout_NeedsSubMuxLock after
-// the map write. Every Publish the client then sends waits out the ceiling,
-// ~1193 hours, instead of timing out when the subscription went quiet.
+// ceiling is what it computes, and registerSubscription_NeedsSubMuxLock
+// used to recompute nothing, unlike Subscribe, which runs
+// updatePublishTimeout_NeedsSubMuxLock after the map write. Every Publish
+// the client then sent waited out the ceiling, ~1193 hours, instead of
+// timing out when the subscription went quiet.
 //
-// Before the recreate the timeout is the subscription's own and not the
-// ceiling, which is what makes the recreate's effect on it a defect and not
-// a never-set value. The responder answers the requests the recreate path
+// The first two assertions pin the registration itself:
+// newTestSubscription registers through the same
+// registerSubscription_NeedsSubMuxLock the recreate uses, so on code where
+// it does not recompute, the timeout is the ceiling already here. The last
+// assertion pins the recreate: the timeout must still be the subscription's
+// own afterwards. The responder answers the requests the recreate path
 // sends, so the test drives the real recreate code without a server.
 //
 // OPC 10000-4 §5.14.1.1 has the client send Publish requests to keep
-// notifications flowing, and §5.14.5 gives a subscription a keep-alive
-// interval its server may publish nothing within; a Publish that cannot
-// time out before then has no bound the specification gives it, so the
-// timeout the client uses must track the smallest interval its
-// subscriptions actually have.
+// notifications flowing, §5.14.2 has CreateSubscription give a subscription
+// its revised keep-alive counts, and §5.14.5 has the server answer a
+// Publish with a keep-alive message when no notification is due within
+// that interval; a Publish that cannot time out before then has no bound
+// the specification gives it, so the timeout the client uses must track
+// the smallest interval its subscriptions actually have.
 func TestRecreatePublishTimeout(t *testing.T) {
 	c, err := NewClient("opc.tcp://example.com:4840")
 	require.NoError(t, err)
@@ -83,10 +87,16 @@ func TestRecreatePublishTimeout(t *testing.T) {
 	require.Equal(t, sub.publishTimeout(), c.publishTimeout())
 	require.NotEqual(t, uasc.MaxTimeout, c.publishTimeout())
 
-	// The restoreSubscriptions step of the reconnect state machine: the
-	// republish fails at once on this client (no session), so the
-	// subscription is recreated, which forgets and re-registers it exactly
-	// the way a reconnect does.
+	// The restoreSubscriptions step of the reconnect state machine. The test
+	// hands the subscription straight to the recreate list; a real reconnect
+	// reaches that list only after the subscription's republish has failed,
+	// which on this unconnected client happens at once (see
+	// sendRepublishRequests). The recreate forgets and re-registers the
+	// subscription exactly the way a reconnect does. The test does not route
+	// the subscription through the republish list instead:
+	// republishOrRecreateSubscriptions counts a failed republish as active
+	// and counts the subscription again once it is recreated, so that route
+	// would report 2 active and fail the assertion below.
 	action, active := c.republishOrRecreateSubscriptions(context.Background(), nil, []uint32{1}, nil)
 	require.Equal(t, none, action)
 	require.Equal(t, 1, active)
