@@ -1134,8 +1134,9 @@ func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
 		// A failed renewal leaves the channel running on a token that
 		// will expire and whose chunks the server will then refuse (OPC
 		// 10000-6 §6.7.4, OPC 10000-4 §5.6.2), so the owner must hear of
-		// the failure and reconnect. A renewal that fails because the
-		// channel is closing is the owner's own doing and is not reported.
+		// the failure and reconnect. A failure observed while the channel
+		// is closing is not reported: the owner is already taking the
+		// channel down.
 		err = errors.Errorf("sechan: security token renewal failed: %w", err)
 		select {
 		case <-s.closing:

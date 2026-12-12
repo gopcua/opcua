@@ -181,25 +181,28 @@ func TestScheduleRenewalSilentWhenChannelClosesBeforeRenewal(t *testing.T) {
 	errch := make(chan error, 1)
 	// a token long-lived enough that the renewal timer is still pending
 	// when the channel closes
-	sc, instance, _ := newRenewalTestChannel(t, errch, 2*time.Second)
+	const lifetime = 2 * time.Second
+	sc, instance, _ := newRenewalTestChannel(t, errch, lifetime)
 
 	// the channel is closing before the renewal timer fires
 	close(sc.closing)
 
 	go sc.scheduleRenewal(instance)
 
-	// wait past the point the renewal timer would have fired
+	// wait past the point a renewal the closing checks let through would
+	// have been reported: the timer fires at 75 % of the lifetime, and
+	// the request then fails after its own deadline
 	select {
 	case err := <-errch:
 		require.Failf(t, "renewal reported for a closing channel", "the channel reported %v", err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(3*lifetime/4 + renewalTestRequestTimeout + timeoutLeniency + 500*time.Millisecond):
 	}
 }
 
 // TestScheduleRenewalSilentWhenChannelClosesDuringRenewal verifies the
 // other way a closing channel can meet its renewal: the renewal request is
 // already on the wire, no answer is coming, and the channel starts
-// closing while the renewal waits for one. The renewal then fails because
+// closing while the renewal waits for one. The renewal then fails while
 // the channel is closing, and that failure must not be reported.
 func TestScheduleRenewalSilentWhenChannelClosesDuringRenewal(t *testing.T) {
 	errch := make(chan error, 1)
@@ -229,10 +232,12 @@ func TestScheduleRenewalSilentWhenChannelClosesDuringRenewal(t *testing.T) {
 	close(sc.closing)
 
 	// the renewal fails when its request times out; nothing may be
-	// reported for a failure the closing itself caused
+	// reported for a failure observed while the channel is closing. The
+	// wait spans twice the request's own deadline, so a report the closing
+	// check let through cannot land after the test stopped listening.
 	select {
 	case err := <-errch:
 		require.Failf(t, "renewal reported for a closing channel", "the channel reported %v", err)
-	case <-time.After(renewalTestRequestTimeout + timeoutLeniency + 250*time.Millisecond):
+	case <-time.After(2 * (renewalTestRequestTimeout + timeoutLeniency)):
 	}
 }
