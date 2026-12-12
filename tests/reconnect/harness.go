@@ -712,6 +712,9 @@ type runRecord struct {
 	// Requests is every service request the server decoded, each with the
 	// connection generation it arrived on.
 	Requests []requestRecord
+	// States is every connection state the client passed to
+	// StateChangedFunc, in the order it passed them.
+	States []opcua.ConnState
 	// Deliveries is what the application's own callback received. It holds at
 	// least one notification whenever HarnessErr is empty, because runScenario
 	// waits for the callback before it commands the drop and every path out of
@@ -1657,8 +1660,7 @@ type runOptions struct {
 // runScenario drives one reconnect scenario against the scripted server and
 // returns the runRecord the test reads. It never aborts: a stage it could not
 // reach is recorded in HarnessErr.
-func runScenario(opts runOptions) runRecord {
-	var out runRecord
+func runScenario(opts runOptions) (out runRecord) {
 	if opts.RepublishSubInvalid && opts.RefusesTransfer {
 		out.HarnessErr = "RepublishSubInvalid and RefusesTransfer both decide what a Republish is " +
 			"answered with, so runRecord.Answerable could not say what the server would have handed back"
@@ -1700,12 +1702,27 @@ func runScenario(opts runOptions) runRecord {
 	}
 	defer func() { srv.ln.Close() }()
 
+	var (
+		statesMu sync.Mutex
+		states   []opcua.ConnState
+	)
+	defer func() {
+		statesMu.Lock()
+		out.States = append([]opcua.ConnState(nil), states...)
+		statesMu.Unlock()
+	}()
+
 	c, err := opcua.NewClient(srv.endpoint,
 		opcua.SecurityMode(ua.MessageSecurityModeNone),
 		opcua.AutoReconnect(true),
 		opcua.ReconnectInterval(opts.ReconnectInterval),
 		opcua.RequestTimeout(3*time.Second),
 		opcua.DialTimeout(3*time.Second),
+		opcua.StateChangedFunc(func(st opcua.ConnState) {
+			statesMu.Lock()
+			states = append(states, st)
+			statesMu.Unlock()
+		}),
 	)
 	if err != nil {
 		out.HarnessErr = fmt.Sprintf("constructing the client: %v", err)

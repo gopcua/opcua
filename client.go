@@ -716,7 +716,9 @@ func (c *Client) State() ConnState {
 }
 
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():
