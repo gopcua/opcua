@@ -236,23 +236,8 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 			req.RetransmitSequenceNumber,
 		)
 
-		s := c.Session()
-		if s == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadSessionClosed
-		}
-
-		sc := c.SecureChannel()
-		if sc == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadNotConnected
-		}
-
 		debug.Printf("RepublishRequest: req=%s", debug.ToJSON(req))
-		var res *ua.RepublishResponse
-		err := sc.SendRequest(ctx, req, c.Session().resp.AuthenticationToken, func(v ua.Response) error {
-			return safeAssign(v, &res)
-		})
+		res, err := c.republishFunc(ctx, req)
 		debug.Printf("RepublishResponse: res=%s err=%v", debug.ToJSON(res), err)
 
 		switch {
@@ -278,18 +263,25 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 			// Process the republished notification and advance sequence number
 			if res.NotificationMessage != nil {
-				c.notifySubscription(ctx, sub, res.NotificationMessage)
 				// A Publish still in flight when the publish loop paused
-				// may have delivered a number past the ones this walk
-				// restores, so hold the lock the publish loop writes
-				// these fields under and move the watermark forward
-				// only: moved backwards, it would let a later re-send
-				// of that higher number pass the already-delivered
-				// check and be delivered twice.
+				// may have delivered this number already, or a number
+				// past the ones this walk restores. Hold the lock the
+				// publish loop writes these fields under to discard a
+				// repeat and to move the watermark forward only: moved
+				// backwards, it would let a later re-send of that higher
+				// number pass the already-delivered check and be
+				// delivered twice. The lock is not held across the
+				// delivery below: the channel the application reads can
+				// wait.
 				c.subMux.Lock()
+				dup := seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber)
 				sub.advanceSeq_NeedsSubMuxLock(res.NotificationMessage.SequenceNumber)
 				nextSeq = sub.nextSeq
 				c.subMux.Unlock()
+
+				if !dup {
+					c.notifySubscription(ctx, sub, res.NotificationMessage)
+				}
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
 
 				if len(availableSeq) > 0 && !slices.Contains(availableSeq, nextSeq) {
@@ -301,6 +293,29 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 		time.Sleep(time.Second)
 	}
+}
+
+// republish sends req on the client's secure channel and returns its
+// answer. It is the default republishFunc; tests replace that to answer
+// without a server.
+func (c *Client) republish(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error) {
+	s := c.Session()
+	if s == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadSessionClosed
+	}
+
+	sc := c.SecureChannel()
+	if sc == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadNotConnected
+	}
+
+	var res *ua.RepublishResponse
+	err := sc.SendRequest(ctx, req, s.resp.AuthenticationToken, func(v ua.Response) error {
+		return safeAssign(v, &res)
+	})
+	return res, err
 }
 
 // registerSubscription_NeedsSubMuxLock registers a subscription while subMux is held.
