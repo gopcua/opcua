@@ -9,15 +9,15 @@ import (
 
 // TestGetInstancesBySecureChannelIDReturnsACopy verifies that the slice
 // a chunk's instances are looked up in is the caller's own copy: a
-// renewal files the new instance under the instances lock from its own
-// goroutine (scheduleRenewal, OPC 10000-4 §5.6.2.1: "Clients should
+// renewal appends the new instance under the instances lock from its
+// own goroutine (scheduleRenewal, OPC 10000-4 §5.6.2.1: "Clients should
 // request a new SecurityToken after 75 % of its lifetime has
 // elapsed."), while the caller iterates the returned slice outside the
 // lock (verifyAndDecrypt). Returning the bucket's own slice hands the
 // caller storage a renewal appends to while it iterates, a data race
-// the -race detector scores; this test pins the copy the comment on
+// the -race detector reports; this test pins the copy the comment on
 // the lookup already promises, which is the part a single-threaded run
-// can score. A different race-free fix, such as the caller iterating
+// can check. A different race-free fix, such as the caller iterating
 // the bucket under instancesMu, would fail this test.
 func TestGetInstancesBySecureChannelIDReturnsACopy(t *testing.T) {
 	sc := &SecureChannel{instances: map[uint32][]*channelInstance{
