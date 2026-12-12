@@ -23,13 +23,13 @@
 //
 // Neighbouring rows: read_while_writing_is_race_free_test.go,
 // setvalue_on_a_subscribed_tag_returns_test.go and
-// setattribute_on_a_subscribed_tag_returns_test.go score the server's
-// own call graph while the channel is healthy;
-// client_keeps_working_across_token_renewals_
-// test.go scores the pair's liveness across token renewals. This row
-// scores what the server does when a client breaks the stream itself -
-// a case no gopcua client can produce, which is why the stimulus is a
-// raw TCP client and not the fixture's one.
+// setattribute_on_a_subscribed_tag_returns_test.go score the
+// server's own call graph while the channel is healthy, and
+// client_keeps_working_across_token_renewals_test.go scores the
+// pair's liveness across token renewals. This row scores what the
+// server does when a client breaks the stream itself - a case no
+// gopcua client can produce, which is why the stimulus is a raw TCP
+// client and not the fixture's one.
 //
 // The row runs against the in-tree gopcua server - the shared fixture
 // in harness.go, whose own connected client stays up and unused,
@@ -56,8 +56,9 @@
 // TestMalformedChunkClosesTheConnection ./tests/server/ (no -race on
 // this machine; it has no C toolchain for the detector), which passed
 // all three runs in 0.45s because the broker closes the connection
-// when its receive loop ends; and measured again on the tree this
-// branch started from - the fix reverted - where the same run failed
+// when its receive loop ends; and measured again with the fix
+// reverted - commit 9ef1f9a, "server: close a secure channel when
+// its connection ends or fails" - where the same run failed
 // 3/3, every arm ending in "the server left the connection open after
 // a chunk it could not decode: the client's read ended with read tcp
 // 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close,

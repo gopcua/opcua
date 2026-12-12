@@ -13,13 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// OPC 10000-6 §6.7 binds a SecureChannel to the connection it was opened
-// on (paraphrased; the spec text is not checkable in this tree): when the
-// client goes away, the channel ends with the connection. A response the
-// old connection still had queued - a Publish response, say - must
-// therefore fail once the server has noticed, not return nil after
-// writing into a socket nobody reads, where the server consumes a
-// notification the client never receives.
+// OPC 10000-6 §7.1.1 binds a SecureChannel to the connection it was
+// opened on (paraphrased; the spec text is not checkable in this
+// tree): when the client goes away, the channel ends with the
+// connection. A response the connection that just ended still had
+// queued - a Publish response, say - must therefore fail once the
+// server has noticed, not return nil after writing into a socket
+// nobody reads, where the server consumes a notification the client
+// never receives.
 func TestSendFailsAfterClientDisconnect(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -42,7 +43,7 @@ func TestSendFailsAfterClientDisconnect(t *testing.T) {
 
 	// Hold the server side of the client's channel while it is live: the
 	// broker drops it from its map on disconnect, and what that leaves
-	// behind is what the send scores.
+	// behind is what the send exercises.
 	var sc *uasc.SecureChannel
 	require.Eventually(t, func() bool {
 		srv.cb.mu.RLock()
@@ -65,8 +66,9 @@ func TestSendFailsAfterClientDisconnect(t *testing.T) {
 		return len(srv.cb.s) == 0
 	}, 5*time.Second, time.Millisecond)
 
-	// The first send decides: an open channel writes into the socket the
-	// peer went away from and returns nil, which is the lost response.
+	// What the first send returns is what the test checks: an open
+	// channel writes into the socket the peer went away from and
+	// returns nil, which is the lost response.
 	err = sc.SendResponseWithContext(ctx, 1, &ua.PublishResponse{
 		ResponseHeader: responseHeader(1, ua.StatusOK),
 	})
