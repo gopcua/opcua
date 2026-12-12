@@ -323,11 +323,13 @@ func (s *Subscription) publishTimeout() time.Duration {
 	// The revised fields change under paramsMu in ModifySubscription; take
 	// the lock to read a pair from one server response.
 	s.paramsMu.Lock()
-	timeout := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval // expected keepalive interval
+	keepAlive := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval
 	s.paramsMu.Unlock()
-	if timeout > uasc.MaxTimeout {
+	if keepAlive > uasc.MaxTimeout/3*2 {
 		return uasc.MaxTimeout
 	}
+	// Half a keep-alive period of headroom, so an answer the server sends late is still received.
+	timeout := keepAlive + keepAlive/2
 	if requestTimeout := s.c.RequestTimeout(); timeout < requestTimeout {
 		return requestTimeout
 	}
