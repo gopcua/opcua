@@ -43,6 +43,19 @@ const (
 	// sequenceNumberWrapFloor.
 	sequenceNumberWrapAfter = math.MaxUint32 - 1024
 	sequenceNumberWrapFloor = 1024
+
+	// The token lifetime bounds the server serves (OPC 10000-4 §5.6.2.2:
+	// the Server revises the Client's RequestedLifetime into the range it
+	// is willing to serve):
+
+	// minSecurityTokenLifetimeMs is the shortest token lifetime the server
+	// issues: a shorter one would expire a token before a client can renew
+	// at 75 % of its lifetime (OPC 10000-4 §5.6.2.1).
+	minSecurityTokenLifetimeMs = uint32(1000) // 1 s
+
+	// maxSecurityTokenLifetimeMs is the longest token lifetime the server
+	// issues; it is the lifetime the gopcua client requests by default.
+	maxSecurityTokenLifetimeMs = uint32(time.Hour / time.Millisecond) // 1 h
 )
 
 type channelKind int
@@ -1037,7 +1050,21 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return ua.StatusBadSecureChannelTokenUnknown
 	}
 
-	s.cfg.Lifetime = req.RequestedLifetime
+	// The server revises the requested token lifetime into the range it
+	// serves (OPC 10000-4 §5.6.2.2): the token handed back lives as long as
+	// RevisedLifetime says, so echoing a request of 0 ms or a few ms
+	// verbatim would expire the token the moment it is issued and leave
+	// the channel refusing every message under it. A request inside the
+	// range is kept unchanged.
+	revisedLifetime := req.RequestedLifetime
+	switch {
+	case revisedLifetime < minSecurityTokenLifetimeMs:
+		revisedLifetime = minSecurityTokenLifetimeMs
+	case revisedLifetime > maxSecurityTokenLifetimeMs:
+		revisedLifetime = maxSecurityTokenLifetimeMs
+	}
+
+	s.cfg.Lifetime = revisedLifetime
 	s.cfg.SecurityMode = req.SecurityMode
 
 	// I had to do the encryption setup in the chunk decoding logic because you have to
@@ -1106,7 +1133,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 			ChannelID:       instance.secureChannelID,
 			TokenID:         instance.securityTokenID,
 			CreatedAt:       createdAt,
-			RevisedLifetime: req.RequestedLifetime,
+			RevisedLifetime: revisedLifetime,
 		},
 		ServerNonce: nonce,
 	}
@@ -1125,7 +1152,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	instance.state = channelActive // todo(fs): is this correct?
 	// s.setState(secureChannelOpen)
 	instance.createdAt = createdAt
-	instance.revisedLifetime = time.Millisecond * time.Duration(req.RequestedLifetime)
+	instance.revisedLifetime = time.Millisecond * time.Duration(revisedLifetime)
 
 	s.instancesMu.Lock()
 	s.instances[instance.secureChannelID] = append(
@@ -1193,8 +1220,17 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	case <-t.C:
 	}
 
+	// An expired instance that is still the active one is the last token
+	// the channel has: every OPN installs its instance as the active one,
+	// so a newer token would have replaced it. Without a live token the
+	// channel can no longer be used, and a server that keeps it open
+	// answers with a token it no longer accepts messages for. The Server
+	// shall instead close the SecureChannel (OPC 10000-4 §5.5.2.1), the
+	// §5.5.5 close Close() performs: a CloseSecureChannel message - one
+	// the client still accepts inside this token's grace window (§5.6.2.1)
+	// - and the teardown of the channel itself.
 	s.instancesMu.Lock()
-	defer s.instancesMu.Unlock()
+	wasActive := s.activeInstance == instance
 
 	// Instances are keyed by the secure channel id, the same key the
 	// chunk dispatch uses to look them up: a token is valid for its
@@ -1216,6 +1252,16 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 			s.instances[instance.secureChannelID],
 			oldInstance,
 		)
+	}
+	s.instancesMu.Unlock()
+
+	// Close() takes the instance lock and sends the CloseSecureChannel
+	// message, so it must not run under instancesMu; on a server channel
+	// the broker reads the connection, so the teardown reaches its read
+	// loop at its next return. A client channel keeps its own expiry-only
+	// behavior: its reconnect machinery owns its teardown.
+	if wasActive && s.kind == server {
+		_ = s.Close()
 	}
 }
 
