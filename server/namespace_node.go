@@ -227,7 +227,7 @@ func (ns *NodeNameSpace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 		// TypeDefinition the response carries is resolved from the target
 		// it names. The other nil fields encode as their null values, so
 		// they pass through to the client.
-		if r.NodeID == nil {
+		if r.NodeID == nil || r.NodeID.NodeID == nil {
 			continue
 		}
 

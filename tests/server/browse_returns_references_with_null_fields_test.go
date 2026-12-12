@@ -41,25 +41,35 @@
 // client connected over the wire - the shared fixture in harness.go -
 // with one addition of its own: the row creates a second, node
 // namespace on the harness server through the public API an application
-// uses, and stores the two references in it, because the scored branch
+// uses, and stores the three references in it, because the scored branch
 // is NodeNameSpace.Browse and the fixture's MapNamespace never reaches
 // it. See harness.go.
 //
 // The row asserts that the browse of the container node answers Good
-// with both references, and that the method reference names the method
-// node it points at, carries NodeClass Method, a null TypeDefinition and
-// a null DisplayName; the companion reference, with no null fields, is
-// the control that proves the browse reached the container's references
-// at all, and its own field values are not scored. The row deliberately
-// does not score bytes: both nulls crossed the wire through two gopcua
-// codecs, so the checks score delivery, and the literal bytes for a
-// ReferenceDescription's null fields are held by ../encoding/
-// reference_description_with_nil_fields_encodes_test.go, which this row
-// names and rests on for them. It also does not score a stored reference
-// with a nil target NodeID - the response's TypeDefinition is resolved
-// from the target, so such a reference names nothing to resolve and
-// Browse skips it - and it does not score the BrowseDescription's
-// ResultMask, which the server ignores.
+// with the two references that name nodes, and that the method
+// reference names the method node it points at, carries NodeClass
+// Method, a null TypeDefinition and a null DisplayName; the companion
+// reference, with no null fields, is the control that proves the browse
+// reached the container's references at all, and its own field values
+// are not scored. The third stored reference names no node at all -
+// its ExpandedNodeID is present but holds a nil inner NodeId - and the
+// row scores the skip the other way round: the browse must answer Good
+// without it, because the response's TypeDefinition is resolved from
+// the target a reference names and this one names nothing. Before the
+// guard covered the empty ExpandedNodeID, the target lookup behind it
+// panicked in Server.Node instead - measured 2026-12-12 with go test
+// -count=1 -tags=conformance -run
+// TestBrowseReturnsReferencesWithNullFields ./tests/server/, which
+// died in that panic; the row keeps the skip measured on every run.
+// The row deliberately does not score bytes: both nulls crossed the
+// wire through two gopcua codecs, so the checks score delivery, and
+// the literal bytes for a ReferenceDescription's null fields are held
+// by ../encoding/reference_description_with_nil_fields_encodes_test.go,
+// which this row names and rests on for them. It also does not score a
+// stored reference with a nil ExpandedNodeID - the same names-no-node
+// rule, in the form a wire client cannot tell from the skipped empty
+// one - and it does not score the BrowseDescription's ResultMask,
+// which the server ignores.
 //
 // No reference stack has been read for this behaviour; what one would
 // mean here - another server's Browse source, and another client's
@@ -85,8 +95,9 @@ const (
 	browseNSName = "BrowseNS"
 
 	// The node ids the row's namespace holds: a container object
-	// referencing the two targets, a method node with no type definition
-	// and no display name, and a variable node as the control target.
+	// holding the three references - two to the targets, one that
+	// names no node - a method node with no type definition and no
+	// display name, and a variable node as the control target.
 	// NewNodeNameSpace seeds its own Objects folder at the ObjectsFolder
 	// id, and its id counter starts at 100, so 1000 and up name nothing
 	// else.
@@ -94,11 +105,12 @@ const (
 	methodID    = 1001
 	companionID = 1002
 
-	// companionName and methodName are the browse names of the two
-	// references, which is how the row tells the returned references
-	// apart.
+	// companionName, methodName and nowhereName are the browse names
+	// of the three references, which is how the row tells the returned
+	// references apart.
 	companionName = "Companion"
 	methodName    = "Reset"
+	nowhereName   = "Nowhere"
 )
 
 func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
@@ -116,7 +128,7 @@ func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
 		return
 	}
 
-	var companion, method *ua.ReferenceDescription
+	var companion, method, nowhere *ua.ReferenceDescription
 	for _, r := range refs {
 		if r.BrowseName == nil {
 			continue
@@ -126,6 +138,8 @@ func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
 			companion = r
 		case r.BrowseName.Name == methodName:
 			method = r
+		case r.BrowseName.Name == nowhereName:
+			nowhere = r
 		}
 	}
 
@@ -135,6 +149,12 @@ func TestBrowseReturnsReferencesWithNullFields(t *testing.T) {
 			"no null fields, so the method reference's absence scores nothing",
 			len(refs))
 		return
+	}
+	if nowhere != nil {
+		t.Errorf("the browse returned the reference that names no node, "+
+			"with target %v: a reference whose ExpandedNodeID holds a nil "+
+			"inner NodeId names nothing to describe, so Browse must skip it",
+			nowhere.NodeID)
 	}
 	if why := methodRefWellFormed(method, ns.ID()); why != "" {
 		t.Errorf("%s", why)
@@ -183,6 +203,16 @@ func addBrowseNamespace(srv *server.Server) *server.NodeNameSpace {
 				// DisplayName and TypeDefinition stay nil: the null
 				// LocalizedText and the null ExpandedNodeId on the wire.
 				NodeClass: ua.NodeClassMethod,
+			},
+			{
+				ReferenceTypeID: ua.NewNumericNodeID(0, id.HasComponent),
+				IsForward:       true,
+				// NodeID is present but holds no inner NodeId: the
+				// reference names no node, so Browse must skip it,
+				// not resolve a type definition from nothing.
+				NodeID:     &ua.ExpandedNodeID{},
+				BrowseName: &ua.QualifiedName{NamespaceIndex: ns.ID(), Name: nowhereName},
+				NodeClass:  ua.NodeClassMethod,
 			},
 		},
 		nil,
