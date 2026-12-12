@@ -832,20 +832,6 @@ func setupFailed(run runRecord) string {
 	return run.HarnessErr
 }
 
-// waitOn polls ok until it holds and returns "" then, or the reason when the
-// deadline passes first.
-func waitOn(reason string, ok func() bool) string {
-	deadline := time.After(10 * time.Second)
-	for !ok() {
-		select {
-		case <-deadline:
-			return reason
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	return ""
-}
-
 // reconnectSetupFailed reports why the run never got the client back onto an
 // activated Session, or "" if it did. A client that never re-activated was
 // never offered the Session's subscriptions back, so nothing it did or did

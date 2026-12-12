@@ -67,4 +67,3 @@ func TestMessageBodyIsTransportError(t *testing.T) {
 		})
 	}
 }
-
