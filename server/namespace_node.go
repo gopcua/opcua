@@ -223,8 +223,11 @@ func (ns *NodeNameSpace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 
 	for i := range n.refs {
 		r := n.refs[i]
-		// we can't have nils in these or the encoder will fail.
-		if r.NodeID == nil || r.BrowseName == nil || r.DisplayName == nil || r.TypeDefinition == nil {
+		// A reference with no target NodeID names no node to describe: the
+		// TypeDefinition the response carries is resolved from the target
+		// it names. The other nil fields encode as their null values, so
+		// they pass through to the client.
+		if r.NodeID == nil {
 			continue
 		}
 
