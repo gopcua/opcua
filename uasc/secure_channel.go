@@ -1218,6 +1218,8 @@ func (s *SecureChannel) sendRequestWithTimeout(
 
 	ch, err := s.sendAsyncWithTimeout(ctx, req, reqID, instance, authToken, respRequired, timeout)
 	s.pendingReq.Done()
+	// sendAsyncWithTimeout drops a handler it registered when it returns
+	// an error.
 	if err != nil {
 		return err
 	}
@@ -1313,7 +1315,13 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	authToken *ua.NodeID,
 	respRequired bool,
 	timeout time.Duration,
-) (<-chan *MessageBody, error) {
+) (resp <-chan *MessageBody, err error) {
+	// A context that is already done must not draw a SequenceNumber or
+	// register a handler. OPC 10000-6 §6.7.2.4: the number "shall be
+	// incremented by exactly one for each MessageChunk sent".
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	instance.Lock()
 	defer instance.Unlock()
@@ -1324,16 +1332,36 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
+	// A cancel that arrived while this send waited for the locks must
+	// not draw a SequenceNumber either.
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// newRequestMessage draws the first SequenceNumber before the body is
+	// encoded. sendMu is held for the whole send, so nothing else can move
+	// the counter. Put it back on error only if no byte of the first chunk
+	// reached the socket.
+	seq := s.sendSequenceNumber
+	var wrote bool
+	var registered bool
+	defer func() {
+		if err != nil && !wrote {
+			s.sendSequenceNumber = seq
+		}
+		if err != nil && registered {
+			s.popHandler(reqID)
+		}
+	}()
+
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	var resp chan *MessageBody
-
 	if respRequired {
 		// register the handler if a callback was passed
-		resp = make(chan *MessageBody, 1)
+		ch := make(chan *MessageBody, 1)
 
 		s.handlersMu.Lock()
 
@@ -1342,8 +1370,10 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, errors.Errorf("error: duplicate handler registration for request id %d", reqID)
 		}
 
-		s.handlers[reqID] = resp
+		s.handlers[reqID] = ch
 		s.handlersMu.Unlock()
+		resp = ch
+		registered = true
 	}
 
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
@@ -1351,11 +1381,17 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		return nil, err
 	}
 
+	// ctx is checked only on the first chunk, before it is written. A
+	// cancel there is an error and the defer puts the counter back.
+	// After a byte of the first chunk has reached the socket,
+	// cancellation does not stop the loop. A sign or write error still
+	// returns; the counter is restored only if no byte of the first
+	// chunk reached the socket.
 	for i, chunk := range chunks {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if i == 0 {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		if i > 0 { // fix sequence number on subsequent chunks
 			number := instance.nextSequenceNumber()
@@ -1367,10 +1403,16 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, err
 		}
 
-		// send the message
+		// A short write that returns an error has still put bytes on the
+		// socket, so the SequenceNumber is spent. Record that before
+		// checking err.
 		var n int
 		s.c.SetWriteDeadline(time.Now().Add(timeout))
-		if n, err = s.c.Write(chunk); err != nil {
+		n, err = s.c.Write(chunk)
+		if n > 0 {
+			wrote = true
+		}
+		if err != nil {
 			return nil, err
 		}
 		s.c.SetWriteDeadline(time.Time{})
