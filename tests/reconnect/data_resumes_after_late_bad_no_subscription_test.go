@@ -31,7 +31,8 @@
 // this row's own, because runScenario's shape is the drop's. See harness.go.
 //
 // The row asserts the outcome: a notification the server created after the
-// replacement existed reached the application's own callback within
+// replacement existed, on the only subscription anything is monitored on,
+// reached the application's own callback within
 // noSubscriptionBound. It does not ask how the client supplies Publishes -
 // one at a time, a counter, a chain - only that some Publish follows the
 // fault. The order is constructed rather than hoped for, and it is a legal
@@ -119,8 +120,8 @@ func TestDataResumesAfterLateBadNoSubscription(t *testing.T) {
 		t.Fatalf("could not set the test up: %s", why)
 	}
 
-	fresh := freshDeliveriesAfterFault(run)
-	published := publishesAfterFault(run)
+	fresh := freshDeliveriesAfterFault(run.Faulted, run.Post)
+	published := publishesAfterFault(run.Faulted, run.Post)
 
 	switch {
 	case len(fresh) > 0:
@@ -182,39 +183,6 @@ func deleteThenRecreateSetupFailed(run lateFaultRun) string {
 			"(the requests between the held Publish and the fault were %v)", seen)
 	}
 	return ""
-}
-
-// publishesAfterFault counts the Publish requests the client sent after the
-// fault was commanded. Faulted is frozen at that moment, so everything past
-// its request log is the client's own doing after the de-queued answer
-// reached it.
-func publishesAfterFault(run lateFaultRun) int {
-	n := 0
-	for _, r := range run.Post.Requests[len(run.Faulted.Requests):] {
-		if r.Service == "PublishRequest" {
-			n++
-		}
-	}
-	return n
-}
-
-// freshDeliveriesAfterFault is the sequence numbers the application's own
-// callback received that the server created after the fault was commanded.
-// The server creates no notification between the replacement's
-// CreateMonitoredItems and the fault - the one Publish gopcua keeps
-// outstanding is the held one, and no other arrives in that window - and
-// after the fault it creates them only in answer to a
-// Publish, on the one subscription anything is monitored on, which is the
-// replacement, so a delivery above Faulted's LastSeq is data the
-// replacement carried.
-func freshDeliveriesAfterFault(run lateFaultRun) []uint32 {
-	var out []uint32
-	for _, d := range run.Post.Deliveries {
-		if d.Seq > run.Faulted.LastSeq {
-			out = append(out, d.Seq)
-		}
-	}
-	return out
 }
 
 // runLateBadNoSubscriptionScenario drives the HeldPublishOnCommand server.
@@ -326,7 +294,7 @@ func runLateBadNoSubscriptionScenario() lateFaultRun {
 	deadline := time.After(noSubscriptionBound)
 	for {
 		srv.snapshot(&run.Post)
-		if len(freshDeliveriesAfterFault(run)) > 0 {
+		if len(freshDeliveriesAfterFault(run.Faulted, run.Post)) > 0 {
 			break
 		}
 		select {
