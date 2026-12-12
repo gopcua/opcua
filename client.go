@@ -415,6 +415,15 @@ func (c *Client) monitor(ctx context.Context) {
 				activeSubs      int                 // number of active subscriptions to resume/recreate
 			)
 
+			waitReconnectInterval := func() bool {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(c.cfg.sechan.ReconnectInterval):
+					return true
+				}
+			}
+
 			for action != none {
 
 				select {
@@ -496,6 +505,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -524,11 +536,17 @@ func (c *Client) monitor(ctx context.Context) {
 						if err != nil {
 							dlog.Printf("recreate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						if err := c.ActivateSession(ctx, s); err != nil {
 							dlog.Printf("reactivate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Print("session recreated")
@@ -538,6 +556,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
