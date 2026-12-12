@@ -380,7 +380,9 @@ func (m *Variant) Encode() ([]byte, error) {
 		buf.WriteInt32(m.arrayLength)
 	}
 
-	m.encode(buf, reflect.ValueOf(m.value))
+	if err := m.encode(buf, reflect.ValueOf(m.value)); err != nil {
+		return nil, err
+	}
 
 	if m.Has(VariantArrayDimensions) {
 		buf.WriteInt32(m.arrayDimensionsLength)
@@ -393,18 +395,27 @@ func (m *Variant) Encode() ([]byte, error) {
 }
 
 // encode recursively writes the values to the buffer.
-func (m *Variant) encode(buf *Buffer, val reflect.Value) {
-	if val.Kind() != reflect.Slice || m.Type() == TypeIDByteString {
-		m.encodeValue(buf, val.Interface())
-		return
+func (m *Variant) encode(buf *Buffer, val reflect.Value) error {
+	// A scalar ByteString is itself a []byte, so for the ByteString type
+	// the slice check alone cannot tell a scalar value from an array of
+	// values: only a []byte is a single ByteString, any deeper slice
+	// holds elements (OPC 10000-6 §5.2.2.16, §5.2.2.7).
+	if val.Kind() != reflect.Slice ||
+		(m.Type() == TypeIDByteString && val.Type() == reflect.TypeOf([]byte{})) {
+		return m.encodeValue(buf, val.Interface())
 	}
 	for i := 0; i < val.Len(); i++ {
-		m.encode(buf, val.Index(i))
+		if err := m.encode(buf, val.Index(i)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// encodeValue writes a single value of the base type to the buffer.
-func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
+// encodeValue writes a single value of the base type to the buffer. A
+// value with no case below cannot be encoded, so it is reported as an
+// error instead of silently writing no bytes.
+func (m *Variant) encodeValue(buf *Buffer, v interface{}) error {
 	switch x := v.(type) {
 	case bool:
 		buf.WriteBool(x)
@@ -456,7 +467,10 @@ func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
 		buf.WriteStruct(x)
 	case *DiagnosticInfo:
 		buf.WriteStruct(x)
+	default:
+		return errors.Errorf("invalid variant value type %T", v)
 	}
+	return nil
 }
 
 // errUnbalancedSlice indicates a multi-dimensional array has different
