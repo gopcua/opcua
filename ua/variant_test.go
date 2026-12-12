@@ -1316,12 +1316,115 @@ func TestVariantValueHelpers(t *testing.T) {
 }
 
 func TestDecodeInvalidType(t *testing.T) {
-	b := []byte{
-		// variant encoding mask
-		0x20, // invalid type id
+	// A type id above 31 is invalid, and the decoder reports it wrapped in
+	// StatusBadDecodingError, which errors.Is finds. That rule is
+	// gopcua's own; OPC 10000-6 §5.2.2.16 says nothing about ids above
+	// the unassigned range.
+	tests := []struct {
+		name string
+		b    []byte
+	}{
+		{
+			name: "type id 32",
+			b: []byte{
+				// variant encoding mask
+				0x20, // invalid type id
+			},
+		},
+		{
+			name: "type id 63",
+			b: []byte{
+				// variant encoding mask
+				0x3f, // invalid type id
+			},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &Variant{}
+			_, err := v.Decode(tt.b)
+			require.ErrorIs(t, err, StatusBadDecodingError)
+		})
+	}
+}
 
-	v := &Variant{}
-	_, err := v.Decode(b)
-	require.EqualError(t, err, "opcua: invalid type id: 32")
+func TestDecodeUnassignedTypeIDs(t *testing.T) {
+	// OPC 10000-6 §5.2.2.16: "The built-in Type Ids 26 through 31 are not
+	// currently assigned but may be used in the future. Decoders shall
+	// accept these IDs, assume the Value contains a ByteString or an array
+	// of ByteStrings and pass both onto the application. Encoders shall not
+	// use these IDs." The decoded variant therefore carries the ByteString
+	// type id, so a re-encode stays within the ids the clause allows
+	// encoders to use.
+	tests := []struct {
+		name string
+		b    []byte
+		want interface{}
+	}{
+		{
+			name: "26 scalar",
+			b: []byte{
+				// variant encoding mask: type id 26
+				0x1a,
+				// bytestring
+				0x03, 0x00, 0x00, 0x00, 'a', 'b', 'c',
+			},
+			want: []byte("abc"),
+		},
+		{
+			name: "31 scalar",
+			b: []byte{
+				// variant encoding mask: type id 31
+				0x1f,
+				// bytestring
+				0x02, 0x00, 0x00, 0x00, 'x', 'y',
+			},
+			want: []byte("xy"),
+		},
+		{
+			name: "30 array of bytestrings",
+			b: []byte{
+				// variant encoding mask: type id 30 | array values
+				0x9e,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// bytestrings
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+			},
+			want: [][]byte{[]byte("a"), []byte("bc")},
+		},
+		{
+			name: "29 array with dimensions",
+			b: []byte{
+				// variant encoding mask: type id 29 | array values | array dimensions
+				0xdd,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// bytestrings
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x01, 0x00, 0x00, 0x00, 'b',
+				0x01, 0x00, 0x00, 0x00, 'c',
+				0x01, 0x00, 0x00, 0x00, 'd',
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions: [2, 2]
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+			want: [][][]byte{
+				{[]byte("a"), []byte("b")},
+				{[]byte("c"), []byte("d")},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &Variant{}
+			_, err := v.Decode(tt.b)
+			require.NoError(t, err)
+			require.Equal(t, TypeIDByteString, v.Type())
+			require.Equal(t, tt.want, v.Value())
+		})
+	}
 }
