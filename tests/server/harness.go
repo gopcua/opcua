@@ -55,6 +55,9 @@ const (
 
 // harness is one server with one MapNamespace and one connected client.
 type harness struct {
+	// srv is the server itself, for a row that adds a namespace of its
+	// own to it through the server's public API.
+	srv    *server.Server
 	ns     *server.MapNamespace
 	client *opcua.Client
 
@@ -112,7 +115,7 @@ func startServerAndClient() (*harness, func(), string) {
 		return nil, func() {}, fmt.Sprintf("connect to %s: %v", endpoint, err)
 	}
 
-	return &harness{ns: ns, client: client, endpoint: endpoint}, func() {
+	return &harness{srv: srv, ns: ns, client: client, endpoint: endpoint}, func() {
 		_ = client.Close(ctx)
 		teardown()
 	}, ""
