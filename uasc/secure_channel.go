@@ -44,6 +44,19 @@ const (
 	// sequenceNumberWrapFloor.
 	sequenceNumberWrapAfter = math.MaxUint32 - 1024
 	sequenceNumberWrapFloor = 1024
+
+	// The token lifetime bounds the server serves (OPC 10000-4 §5.6.2.2:
+	// the Server revises the Client's RequestedLifetime into the range it
+	// is willing to serve):
+
+	// minSecurityTokenLifetimeMs is the shortest token lifetime the server
+	// issues: a shorter one would expire a token before a client can renew
+	// at 75 % of its lifetime (OPC 10000-4 §5.6.2.1).
+	minSecurityTokenLifetimeMs = uint32(1000) // 1 s
+
+	// maxSecurityTokenLifetimeMs is the longest token lifetime the server
+	// issues; it is the lifetime the gopcua client requests by default.
+	maxSecurityTokenLifetimeMs = uint32(time.Hour / time.Millisecond) // 1 h
 )
 
 type channelKind int
@@ -256,6 +269,16 @@ type SecureChannel struct {
 	openingInstance *channelInstance
 	openingMu       sync.Mutex
 
+	// securityTokenID is the TokenId of the security token the server
+	// channel issued last. The broker seeds it once per connection and
+	// every RENEW takes the next value, since a RENEW issues a new
+	// SecurityToken whose TokenId no other token of the channel may
+	// carry (OPC 10000-4 §5.6.2.2, OPC 10000-6 §6.7.2.3). Only the
+	// goroutine that reads the connection and handles every
+	// OpenSecureChannel request reads and writes it, so it needs no
+	// lock.
+	securityTokenID uint32
+
 	// errorCh receive dispatcher errors
 	errch chan<- error
 
@@ -300,6 +323,7 @@ func NewServerSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, errCh ch
 	s.openingInstance = newChannelInstance(s)
 	s.openingInstance.secureChannelID = secureChannelID
 	s.sendSequenceNumber = sequenceNumber
+	s.securityTokenID = securityTokenID
 	s.openingInstance.securityTokenID = securityTokenID
 
 	return s, nil
@@ -1073,7 +1097,21 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return ua.StatusBadSecureChannelTokenUnknown
 	}
 
-	s.cfg.Lifetime = req.RequestedLifetime
+	// The server revises the requested token lifetime into the range it
+	// serves (OPC 10000-4 §5.6.2.2): the token handed back lives as long as
+	// RevisedLifetime says, so echoing a request of 0 ms or a few ms
+	// verbatim would expire the token the moment it is issued and leave
+	// the channel refusing every message under it. A request inside the
+	// range is kept unchanged.
+	revisedLifetime := req.RequestedLifetime
+	switch {
+	case revisedLifetime < minSecurityTokenLifetimeMs:
+		revisedLifetime = minSecurityTokenLifetimeMs
+	case revisedLifetime > maxSecurityTokenLifetimeMs:
+		revisedLifetime = maxSecurityTokenLifetimeMs
+	}
+
+	s.cfg.Lifetime = revisedLifetime
 	s.cfg.SecurityMode = req.SecurityMode
 
 	// I had to do the encryption setup in the chunk decoding logic because you have to
@@ -1108,17 +1146,30 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return err
 	}
 
-	instance := s.openingInstance
+	// The token gets its own instance: s.openingInstance is only the OPN
+	// vehicle, whose algo readChunk re-derives on every secure OPN, so a token's
+	// keys must not live in it. A RENEW issues a new SecurityToken
+	// (OPC 10000-4 §5.6.2.2) whose TokenId no other token of the channel
+	// carries (OPC 10000-6 §6.7.2.3), while the previous instance stays
+	// behind with its keys: messages secured with the old token keep
+	// arriving until it expires (OPC 10000-6 §6.7.4).
+	instance := newChannelInstance(s)
+	instance.secureChannelID = s.openingInstance.secureChannelID
+	if req.RequestType == ua.SecurityTokenRequestTypeRenew {
+		s.securityTokenID++
+	}
+	instance.securityTokenID = s.securityTokenID
 	instance.algo = algo
 	instance.sc.requestID = req.RequestHeader.RequestHandle // todo(fs): is this correct?
 
+	createdAt := s.timeNow()
 	nonce := make([]byte, instance.algo.NonceLength())
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
 	resp := &ua.OpenSecureChannelResponse{
 		ResponseHeader: &ua.ResponseHeader{
-			Timestamp:          s.timeNow(),
+			Timestamp:          createdAt,
 			RequestHandle:      req.RequestHeader.RequestHandle,
 			ServiceDiagnostics: &ua.DiagnosticInfo{},
 			StringTable:        []string{},
@@ -1128,8 +1179,8 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		SecurityToken: &ua.ChannelSecurityToken{
 			ChannelID:       instance.secureChannelID,
 			TokenID:         instance.securityTokenID,
-			CreatedAt:       s.timeNow(),
-			RevisedLifetime: req.RequestedLifetime,
+			CreatedAt:       createdAt,
+			RevisedLifetime: revisedLifetime,
 		},
 		ServerNonce: nonce,
 	}
@@ -1147,6 +1198,8 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 
 	instance.state = channelActive // todo(fs): is this correct?
 	// s.setState(secureChannelOpen)
+	instance.createdAt = createdAt
+	instance.revisedLifetime = time.Millisecond * time.Duration(revisedLifetime)
 
 	s.instancesMu.Lock()
 	s.instances[instance.secureChannelID] = append(
@@ -1156,6 +1209,11 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	s.activeInstance = instance
 	s.instancesMu.Unlock()
 
+	// Every token expires: its instance is dropped once its lifetime
+	// and grace window pass, so a channel that renews keeps exactly its
+	// live tokens and the bucket stays bounded.
+	go s.scheduleExpiration(instance)
+
 	return nil
 }
 
@@ -1164,7 +1222,7 @@ func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
 	// Clients should request a new SecurityToken after 75 % of its lifetime has elapsed. This should ensure that
 	// clients will receive the new SecurityToken before the old one actually expire
 	const renewAfter = 0.75
-	when := time.Second * time.Duration(instance.revisedLifetime.Seconds()*renewAfter)
+	when := time.Duration(float64(instance.revisedLifetime) * renewAfter)
 
 	debug.Printf("uasc %d: security token is refreshed at %s (%s). channelID=%d tokenID=%d", s.c.ID(), time.Now().UTC().Add(when).Format(time.RFC3339), when, instance.secureChannelID, instance.securityTokenID)
 
@@ -1196,7 +1254,7 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	// https://reference.opcfoundation.org/v104/Core/docs/Part4/5.5.2/#5.5.2.1
 	// Clients should accept Messages secured by an expired SecurityToken for up to 25 % of the token lifetime.
 	const expireAfter = 1.25
-	when := time.Second * time.Duration(instance.revisedLifetime.Seconds()*expireAfter)
+	when := time.Duration(float64(instance.revisedLifetime) * expireAfter)
 
 	debug.Printf("uasc %d: security token expires at %s (%s). channelID=%d tokenID=%d", s.c.ID(), time.Now().UTC().Add(when).Format(time.RFC3339), when, instance.secureChannelID, instance.securityTokenID)
 
@@ -1209,18 +1267,26 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	case <-t.C:
 	}
 
+	// An expired instance that is still the active one is the last token
+	// the channel has: every OPN installs its instance as the active one,
+	// so a newer token would have replaced it. Without a live token the
+	// channel can no longer be used, and a server that keeps it open
+	// answers with a token it no longer accepts messages for. The Server
+	// shall instead close the SecureChannel (OPC 10000-4 §5.5.2.1), the
+	// §5.5.5 close Close() performs: a CloseSecureChannel message - one
+	// the client still accepts inside this token's grace window (§5.6.2.1)
+	// - and the teardown of the channel itself.
 	s.instancesMu.Lock()
-	defer s.instancesMu.Unlock()
+	wasActive := s.activeInstance == instance
 
 	// Instances are keyed by the secure channel id, the same key the
 	// chunk dispatch uses to look them up: a token is valid for its
 	// channel until it expires (OPC 10000-4 §5.5.2, OPC 10000-6 §6.7.2.4),
 	// so expiring one must remove it from the bucket its chunks are
 	// found under. Only the expiring instance itself is dropped, compared
-	// by identity rather than by token id: a renewal must issue a new
-	// token (OPC 10000-4 §5.5.2, OPC 10000-6 §6.7.2.3), but a server that
-	// reuses the TokenId, as gopcua's own server does, would otherwise
-	// lose the renewed token together with the expired one.
+	// by identity rather than by token id: a peer that hands two tokens
+	// of one channel the same TokenId must not lose the live one together
+	// with the expired one.
 	oldInstances := s.instances[instance.secureChannelID]
 
 	s.instances[instance.secureChannelID] = []*channelInstance{}
@@ -1233,6 +1299,16 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 			s.instances[instance.secureChannelID],
 			oldInstance,
 		)
+	}
+	s.instancesMu.Unlock()
+
+	// Close() takes the instance lock and sends the CloseSecureChannel
+	// message, so it must not run under instancesMu; on a server channel
+	// the broker reads the connection, so the teardown reaches its read
+	// loop at its next return. A client channel keeps its own expiry-only
+	// behavior: its reconnect machinery owns its teardown.
+	if wasActive && s.kind == server {
+		_ = s.Close()
 	}
 }
 
