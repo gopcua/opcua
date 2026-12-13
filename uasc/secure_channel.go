@@ -1567,9 +1567,18 @@ func (s *SecureChannel) Close() (err error) {
 func (s *SecureChannel) close() error {
 	debug.Printf("uasc %d: Close()", s.c.ID())
 
-	defer func() {
-		close(s.closing)
-	}()
+	// Signal the dispatcher before, not after, the CloseSecureChannel
+	// send below. The send is best-effort and bounded by nothing but its
+	// write deadline - RequestTimeout, 10 s by default - which it runs
+	// out against a peer that reads nothing, so a signal that waits for
+	// it keeps the dispatcher running, and once the connection is dead
+	// spinning, for that whole time. Nothing in the send depends on the
+	// dispatcher: it registers no response handler and returns as soon
+	// as its chunks are on the wire, and the requests still in flight
+	// learn of the disconnect through s.disconnected, which the
+	// dispatcher closes on its way out. Close's closeOnce guards the
+	// once-only close of the channel.
+	close(s.closing)
 
 	s.reqLocker.unlock()
 	s.rcvLocker.unlock()
