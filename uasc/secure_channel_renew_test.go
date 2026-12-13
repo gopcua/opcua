@@ -410,7 +410,7 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 		},
 		ServerNonce: nil,
 	}
-	require.NoError(t, s.handleOpenSecureChannelResponse(issued, nil, instance), "handling the OPN response failed")
+	require.NoError(t, s.handleOpenSecureChannelResponse(issued, ua.SecurityTokenRequestTypeIssue, nil, instance), "handling the OPN response failed")
 	// open() clears the OPN vehicle once the exchange completes; a
 	// RENEW's open() refuses to run with it still set. The renewal
 	// goroutine reads it under openingMu, so clear it under that lock.
