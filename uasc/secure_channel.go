@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -122,6 +123,15 @@ func (b MessageBody) isChannelError() bool {
 	code, ok := b.Err.(ua.StatusCode)
 	return !ok || channelLost(code)
 }
+
+// errReadHeaderFailed marks a read failure of the connection itself, as
+// opposed to a decoding error on one message: the connection is dead or
+// the chunk stream is desynchronized, so every further read can only fail
+// again. A locally closed connection never reaches io.EOF - it returns
+// "use of closed network connection" forever - so the dispatcher stops on
+// this error instead of spinning (OPC 10000-6 §7.1.4: a SecureChannel
+// ends with its connection; §7.1.5: report a fatal error once and close).
+var errReadHeaderFailed = errors.New("sechan: read header failed")
 
 func (b MessageBody) Request() ua.Request {
 	if x, ok := b.body.(ua.Request); ok {
@@ -403,6 +413,14 @@ func (s *SecureChannel) dispatcher() {
 					debug.Printf("uasc %d/%d: no handler for transport error, failing requests in flight: %v",
 						s.c.ID(), msg.RequestID, msg.Err)
 					s.failPending(msg.Err)
+					// The transport itself failed: every further read
+					// fails the same way (see errReadHeaderFailed), so
+					// stop now that the monitor has been told and the
+					// requests in flight have been failed, instead of
+					// spinning on the dead connection.
+					if errors.Is(msg.Err, errReadHeaderFailed) {
+						return
+					}
 					continue
 				}
 
@@ -642,7 +660,11 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 		return nil, err
 	}
 	if err != nil {
-		return nil, errors.Errorf("sechan: read header failed: %s %#v", err, err)
+		// Wrap with the sentinel so the dispatcher can tell a dead
+		// transport from a per-message decoding error, and with %w so
+		// errors.Is keeps matching net.ErrClosed and friends.
+		debug.Printf("uasc %d: transport read failed: %#v", s.c.ID(), err)
+		return nil, fmt.Errorf("%w: %w", errReadHeaderFailed, err)
 	}
 
 	const hdrlen = 12 // TODO: move to pkg level const
