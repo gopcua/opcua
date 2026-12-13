@@ -20,6 +20,7 @@ import (
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
+	"github.com/gopcua/opcua/internal/servicefault"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uacp"
 	"github.com/gopcua/opcua/uapolicy"
@@ -87,32 +88,11 @@ type MessageBody struct {
 	// server answered on an open channel, as opposed to a transport or
 	// decoding error. Such a fault names one request; it is handed to
 	// that request's handler and is a channel error only when the status
-	// says the channel or the session is gone (see channelLost).
+	// says the channel or the session is gone (see
+	// servicefault.ChannelLost).
 	serviceFault bool
 
 	body any
-}
-
-// channelLost reports whether a service result means the secure channel
-// or the session it carried can no longer be used, so that the client's
-// monitor has to reconnect. Every other service-level status is the
-// answer to the request that drew it: Bad_TooManyOperations,
-// Bad_ServiceUnsupported, Bad_UserAccessDenied and their like leave the
-// channel exactly as it was.
-func channelLost(code ua.StatusCode) bool {
-	switch code {
-	case ua.StatusBadSecureChannelIDInvalid,
-		ua.StatusBadSecureChannelClosed,
-		ua.StatusBadSecureChannelTokenUnknown,
-		ua.StatusBadSessionIDInvalid,
-		ua.StatusBadSessionClosed,
-		ua.StatusBadSessionNotActivated,
-		ua.StatusBadSubscriptionIDInvalid,
-		ua.StatusBadCertificateInvalid,
-		ua.StatusBadConnectionClosed:
-		return true
-	}
-	return false
 }
 
 // isTransportError reports whether Err is an error that names no request:
@@ -134,7 +114,7 @@ func (b MessageBody) isChannelError() bool {
 		return true
 	}
 	code, ok := b.Err.(ua.StatusCode)
-	return !ok || channelLost(code)
+	return !ok || servicefault.ChannelLost(code)
 }
 
 // errReadHeaderFailed marks a read failure of the connection itself, as
