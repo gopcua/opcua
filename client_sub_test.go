@@ -57,39 +57,13 @@ func (c *stubClient) ForgetSubscription(context.Context, uint32) {}
 func (c *stubClient) RequestTimeout() time.Duration              { return time.Second }
 
 // recreateResponder answers the DeleteSubscriptions, CreateSubscription and
-// CreateMonitoredItems requests which recreateSubscription sends. newSubID is
-// the subscription id the server assigns to the recreated subscription and
+// CreateMonitoredItems requests which recreateSubscription sends, leaving the
+// subscription's revised counts at the zero values. newSubID is the
+// subscription id the server assigns to the recreated subscription and
 // itemStatus is the operation level status code returned for every monitored
 // item.
 func recreateResponder(newSubID uint32, itemStatus ua.StatusCode) func(ua.Request, func(ua.Response) error) error {
-	return func(req ua.Request, h func(ua.Response) error) error {
-		switch req := req.(type) {
-		case *ua.DeleteSubscriptionsRequest:
-			return h(&ua.DeleteSubscriptionsResponse{
-				ResponseHeader: &ua.ResponseHeader{},
-				Results:        []ua.StatusCode{ua.StatusOK},
-			})
-
-		case *ua.CreateSubscriptionRequest:
-			return h(&ua.CreateSubscriptionResponse{
-				ResponseHeader: &ua.ResponseHeader{},
-				SubscriptionID: newSubID,
-			})
-
-		case *ua.CreateMonitoredItemsRequest:
-			res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
-			for i := range req.ItemsToCreate {
-				res.Results = append(res.Results, &ua.MonitoredItemCreateResult{
-					StatusCode:      itemStatus,
-					MonitoredItemID: uint32(i + 1),
-				})
-			}
-			return h(res)
-
-		default:
-			return ua.StatusBadServiceUnsupported
-		}
-	}
+	return recreateResponderWithCounts(newSubID, 0, 0, 0, itemStatus)
 }
 
 // rejectingRecreateResponder answers DeleteSubscriptions and then rejects
