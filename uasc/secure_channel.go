@@ -264,6 +264,24 @@ type SecureChannel struct {
 	// refused response to the caller waiting in open() (see refuseOPNResponse).
 	openingReqID atomic.Uint32
 
+	// opened reports whether the server channel has answered an
+	// OpenSecureChannel. openedMu guards openedPolicy and openedMode, the
+	// security of the token the channel accepted: the goroutine that
+	// receives the channel's messages writes them only once an
+	// OpenSecureChannel has passed every check (see
+	// handleOpenSecureChannelRequest) — a refused one commits nothing —
+	// and HasMessageSecurity reads them from other goroutines, so every
+	// access goes through the mutex. A renewal
+	// OpenSecureChannel may not change them (OPC 10000-4 §5.6.2.2: RENEW
+	// "creates a new SecurityToken for an existing SecureChannel"; a
+	// different policy or mode opens a different channel, not a new
+	// token for this one). opened itself is used only by the goroutine
+	// that receives the channel's messages.
+	openedMu     sync.Mutex
+	opened       bool
+	openedPolicy string
+	openedMode   ua.MessageSecurityMode
+
 	// errorCh receive dispatcher errors
 	errch chan<- error
 
@@ -303,6 +321,10 @@ func NewServerSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, errCh ch
 	s, err := newSecureChannel(endpoint, c, cfg, server, errCh, secureChannelID, sequenceNumber, securityTokenID)
 	if err != nil {
 		return nil, err
+	}
+
+	if cfg.OfferedSecurityPolicies == nil {
+		debug.Printf("uasc %d: Config.OfferedSecurityPolicies is nil: accepting every security policy and mode the channel can decrypt", s.c.ID())
 	}
 
 	s.openingInstance = newChannelInstance(s)
@@ -354,9 +376,24 @@ func newSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, kind channelKi
 		chunks:       make(map[uint32][]*MessageChunk),
 		chunkBytes:   make(map[uint32]uint64),
 		handlers:     make(map[uint32]chan *MessageBody),
+		// The security HasMessageSecurity reports until an
+		// OpenSecureChannel is accepted: the config the channel was
+		// created with.
+		openedPolicy: cfg.SecurityPolicyURI,
+		openedMode:   cfg.SecurityMode,
 	}
 
 	return s, nil
+}
+
+// HasMessageSecurity reports whether the channel's accepted security token was
+// opened with message security, i.e. not with SecurityPolicy None and
+// MessageSecurityMode None. It reads the accepted token, never an
+// OpenSecureChannel still being validated.
+func (s *SecureChannel) HasMessageSecurity() bool {
+	s.openedMu.Lock()
+	defer s.openedMu.Unlock()
+	return s.openedPolicy != ua.SecurityPolicyURINone || s.openedMode != ua.MessageSecurityModeNone
 }
 
 func (s *SecureChannel) RemoteAddr() net.Addr {
@@ -762,6 +799,22 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 				))
 			}
 		} else {
+			// A server accepts a SecureChannel only with the SecurityPolicy of
+			// one of its endpoints, so refuse the OPN here, before the channel
+			// adopts the policy and tries to decrypt with it. SecurityPolicy
+			// None is the exception: the discovery services shall not require
+			// message security (see server/service_handlers.go for the rule),
+			// so a client may always open a None channel for discovery, even
+			// when the server offers no None endpoint; the mode that goes with
+			// it is checked when the request is handled (see
+			// handleOpenSecureChannelRequest), since the SecurityMode sits
+			// inside the encrypted request body.
+			if s.cfg.OfferedSecurityPolicies != nil {
+				if _, ok := s.cfg.OfferedSecurityPolicies[m.SecurityPolicyURI]; !ok && m.SecurityPolicyURI != ua.SecurityPolicyURINone {
+					return nil, errors.Errorf("sechan: security policy %s is not one of the policies this server offers: %w", m.SecurityPolicyURI, ua.StatusBadSecurityPolicyRejected)
+				}
+			}
+
 			// The server learns the client's security policy and certificate
 			// from the OPN request, on a config that the server creates fresh
 			// per connection.
@@ -1126,6 +1179,13 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 
 	instance.SetMaximumBodySize(int(s.c.SendBufSize()))
 
+	// The channel is open; commit the negotiated security the getters
+	// report (see the opened fields).
+	s.openedMu.Lock()
+	s.openedPolicy = s.cfg.SecurityPolicyURI
+	s.openedMode = s.cfg.SecurityMode
+	s.openedMu.Unlock()
+
 	s.instancesMu.Lock()
 	defer s.instancesMu.Unlock()
 
@@ -1232,6 +1292,36 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		revisedLifetime = maxSecurityTokenLifetimeMs
 	}
 
+	// A server accepts a SecureChannel only with the SecurityMode of one
+	// of its endpoints. The policy was already checked when the OPN chunk
+	// was read (see readChunk); this is where the mode, which sits inside
+	// the encrypted request body, is checked. A renewal cannot change the
+	// security of the open channel either.
+	//
+	// SecurityPolicy None with SecurityMode None is the exception: a
+	// server answers an OPN with this pair even when it offers no None
+	// endpoint, because the discovery services shall not require message
+	// security (see server/service_handlers.go for the rule), and then
+	// restricts the channel to the discovery services. SecurityPolicy
+	// None pairs with no mode but None, so anything else on that policy
+	// is refused.
+	if s.cfg.OfferedSecurityPolicies != nil {
+		if !s.securityModeOffered(s.cfg.SecurityPolicyURI, req.SecurityMode) &&
+			!(s.cfg.SecurityPolicyURI == ua.SecurityPolicyURINone && req.SecurityMode == ua.MessageSecurityModeNone) {
+			return ua.StatusBadSecurityModeRejected
+		}
+	}
+	if s.opened {
+		if s.cfg.SecurityPolicyURI != s.openedPolicy {
+			return ua.StatusBadSecurityPolicyRejected
+		}
+		if req.SecurityMode != s.openedMode {
+			return ua.StatusBadSecurityModeRejected
+		}
+	}
+
+	s.cfg.Lifetime = req.RequestedLifetime
+
 	s.cfg.Lifetime = revisedLifetime
 	s.cfg.SecurityMode = req.SecurityMode
 
@@ -1335,7 +1425,29 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	// live tokens and the bucket stays bounded.
 	go s.scheduleExpiration(instance)
 
+	// The channel is open. Commit the security the getters report only
+	// now that every check has passed, so a request handled while a
+	// later OpenSecureChannel is being refused still sees the security
+	// of the accepted token; a renewal of it must keep this security
+	// (see the opened fields).
+	s.opened = true
+	s.openedMu.Lock()
+	s.openedPolicy = s.cfg.SecurityPolicyURI
+	s.openedMode = req.SecurityMode
+	s.openedMu.Unlock()
+
 	return nil
+}
+
+// securityModeOffered reports whether the server offers the security mode
+// with the policy on one of its endpoints.
+func (s *SecureChannel) securityModeOffered(policyURI string, mode ua.MessageSecurityMode) bool {
+	for _, m := range s.cfg.OfferedSecurityPolicies[policyURI] {
+		if m == mode {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
