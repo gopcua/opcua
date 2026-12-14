@@ -244,7 +244,7 @@ func (s *SubscriptionService) Publish(sc *uasc.SecureChannel, r ua.Request, reqI
 	}
 
 	select {
-	case session.PublishRequests <- PubReq{Req: req, ID: reqID, Channel: sc}:
+	case session.PublishRequests <- PubReq{Req: req, ID: reqID, channel: sc}:
 	default:
 		if s.srv.cfg.logger != nil {
 			s.srv.cfg.logger.Warn("Too many publish reqs.")
@@ -348,13 +348,13 @@ type PubReq struct {
 	// go back on this channel: a client that lost its connection re-activates
 	// the session on a new secure channel and keeps publishing from there, while
 	// the subscription was created on the old, now dead, channel.
-	Channel *uasc.SecureChannel
+	channel *uasc.SecureChannel
 }
 
 // channelFor returns the secure channel a publish response has to be sent on.
 func (s *Subscription) channelFor(pubreq PubReq) *uasc.SecureChannel {
-	if pubreq.Channel != nil {
-		return pubreq.Channel
+	if pubreq.channel != nil {
+		return pubreq.channel
 	}
 	return s.Channel
 }
@@ -385,6 +385,10 @@ type Subscription struct {
 	Mu       sync.Mutex
 	running  bool
 	shutdown chan struct{}
+
+	// done is closed when the background task returns. The task is the only reader of
+	// NotifyChannel, so once done is closed a send on NotifyChannel can never complete.
+	done chan struct{}
 }
 
 func NewSubscription() *Subscription {
@@ -393,6 +397,7 @@ func NewSubscription() *Subscription {
 		NotifyChannel: make(chan *ua.MonitoredItemNotification, 100),
 		ModifyChannel: make(chan *ua.ModifySubscriptionRequest, 2),
 		shutdown:      make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -446,6 +451,9 @@ func (s *Subscription) run() {
 		}
 		s.srv.deleteSubscription(s.ID, s)
 	}()
+	// Deferred after the cleanup above so it runs first: senders blocked on NotifyChannel must be
+	// released before DeleteSubscription waits for the monitored item service lock they hold.
+	defer close(s.done)
 
 	keepalive_counter := 0
 	lifetime_counter := 0

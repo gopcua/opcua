@@ -17,7 +17,7 @@ exists so a reader can tell them from a behaviour nobody thought of.
 | an application-side value cache | the Client "should make sure that it does not overwrite newer data in the Client with older values provided through Republish" |
 | a configurable monitored node plus a ServerStatus node | "A Client should subscribe for the State Variable in the ServerStatus to detect shutdown" |
 | a server-initiated connection | reverse connect |
-| a run that goes silent without closing the transport | "The preferred mechanism for a Client to monitor the connection status is through the keep-alive of the Subscription" |
+| a run that stalls its stream without dropping the connection — SilentAfterDrop holds only post-drop connections silent, so the keep-alive behaviour still has no live connection that stops answering | "The preferred mechanism for a Client to monitor the connection status is through the keep-alive of the Subscription" |
 
 Some of these need more than the table says.
 
