@@ -57,39 +57,13 @@ func (c *stubClient) ForgetSubscription(context.Context, uint32) {}
 func (c *stubClient) RequestTimeout() time.Duration              { return time.Second }
 
 // recreateResponder answers the DeleteSubscriptions, CreateSubscription and
-// CreateMonitoredItems requests which recreateSubscription sends. newSubID is
-// the subscription id the server assigns to the recreated subscription and
+// CreateMonitoredItems requests which recreateSubscription sends, leaving the
+// subscription's revised counts at the zero values. newSubID is the
+// subscription id the server assigns to the recreated subscription and
 // itemStatus is the operation level status code returned for every monitored
 // item.
 func recreateResponder(newSubID uint32, itemStatus ua.StatusCode) func(ua.Request, func(ua.Response) error) error {
-	return func(req ua.Request, h func(ua.Response) error) error {
-		switch req := req.(type) {
-		case *ua.DeleteSubscriptionsRequest:
-			return h(&ua.DeleteSubscriptionsResponse{
-				ResponseHeader: &ua.ResponseHeader{},
-				Results:        []ua.StatusCode{ua.StatusOK},
-			})
-
-		case *ua.CreateSubscriptionRequest:
-			return h(&ua.CreateSubscriptionResponse{
-				ResponseHeader: &ua.ResponseHeader{},
-				SubscriptionID: newSubID,
-			})
-
-		case *ua.CreateMonitoredItemsRequest:
-			res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
-			for i := range req.ItemsToCreate {
-				res.Results = append(res.Results, &ua.MonitoredItemCreateResult{
-					StatusCode:      itemStatus,
-					MonitoredItemID: uint32(i + 1),
-				})
-			}
-			return h(res)
-
-		default:
-			return ua.StatusBadServiceUnsupported
-		}
-	}
+	return recreateResponderWithCounts(newSubID, 0, 0, 0, itemStatus)
 }
 
 // rejectingRecreateResponder answers DeleteSubscriptions and then rejects
@@ -423,4 +397,170 @@ func TestMonitorSubscriptionsSnapshotsStateBeforePublish(t *testing.T) {
 	}
 	require.False(t, c.publishPaused.Load(),
 		"self-pause overwrote a resume that landed during the publish")
+}
+
+// TestSeqAlreadyDelivered checks the sequence number comparison behind the
+// duplicate suppression in handleNotification_NeedsSubMuxLock. A notification
+// at or behind the highest number the client has delivered is a repeat, and
+// the numbers wrap from 2^32-1 back to 1 (Part 4, 5.14.1.1), so a comparison on
+// the plain integers would call the first notification after the wrap a
+// repeat and drop it.
+func TestSeqAlreadyDelivered(t *testing.T) {
+	tests := []struct {
+		name    string
+		lastSeq uint32
+		seq     uint32
+		want    bool
+	}{
+		{"nothing delivered yet", 0, 1, false},
+		{"next number", 5, 6, false},
+		{"repeat of the last number", 5, 5, true},
+		{"repeat of an older number", 5, 3, true},
+		{"gap ahead", 5, 9, false},
+		{"first number after the wrap", 0xffffffff, 1, false},
+		{"number after the wrap, several ahead", 0xffffffff, 4, false},
+		{"repeat of the last number at the wrap", 0xffffffff, 0xffffffff, true},
+		{"repeat of an older number at the wrap", 0xfffffffe, 0xfffffffc, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, seqAlreadyDelivered(tt.lastSeq, tt.seq))
+		})
+	}
+}
+
+// TestAdvanceSeqNeverMovesBackwards checks the watermark rule the republish
+// walk applies to the number a Republish returned: a Publish still in
+// flight when the publish loop paused may have delivered a number past the
+// ones the walk fills in behind it, so the walk must not move the watermark
+// back to a republished number below it -- a later re-send of the higher
+// number would then pass the already-delivered check and be delivered
+// twice.
+func TestAdvanceSeqNeverMovesBackwards(t *testing.T) {
+	tests := []struct {
+		name        string
+		lastSeq     uint32
+		republished uint32
+		wantLastSeq uint32
+		wantNextSeq uint32
+	}{
+		{"republished number below the watermark", 7004, 7003, 7004, 7005},
+		{"republished number far below the watermark", 7004, 7002, 7004, 7005},
+		{"republished number equal to the watermark", 7004, 7004, 7004, 7005},
+		{"republished number ahead moves the watermark", 7003, 7004, 7004, 7005},
+		{"nothing delivered yet", 0, 1, 1, 2},
+		{"republished number below the watermark at the wrap", 2, 0xffffffff, 2, 3},
+		{"republished number ahead across the wrap", 0xfffffffe, 3, 3, 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := &Subscription{lastSeq: tt.lastSeq, nextSeq: tt.lastSeq + 1}
+			sub.advanceSeq_NeedsSubMuxLock(tt.republished)
+			require.Equal(t, tt.wantLastSeq, sub.lastSeq)
+			require.Equal(t, tt.wantNextSeq, sub.nextSeq)
+		})
+	}
+}
+
+// republishResponder answers the Republish requests sendRepublishRequests
+// sends with the given notifications, in order, and then reports that the
+// retransmission queue holds nothing more. onAnswer, when set, runs before
+// the first answer, the moment a Republish is on the wire. The responder
+// replaces the client's republishFunc, the secure-channel exchange the walk
+// runs, so a test drives the real walk without a server.
+func republishResponder(t *testing.T, onAnswer func(), notifs ...*ua.NotificationMessage) func(context.Context, *ua.RepublishRequest) (*ua.RepublishResponse, error) {
+	return func(_ context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error) {
+		if len(notifs) == 0 {
+			return nil, ua.StatusBadMessageNotAvailable
+		}
+		require.Equal(t, notifs[0].SequenceNumber, req.RetransmitSequenceNumber,
+			"Republish was answered with a number other than the one it asked for")
+		if onAnswer != nil {
+			onAnswer()
+			onAnswer = nil
+		}
+		res := &ua.RepublishResponse{
+			ResponseHeader:      &ua.ResponseHeader{},
+			NotificationMessage: notifs[0],
+		}
+		notifs = notifs[1:]
+		return res, nil
+	}
+}
+
+// TestRepublishSkipsAlreadyDeliveredNotification guards the republish walk
+// against the duplicate delivery this PR fixed on the publish path (see
+// handleNotification_NeedsSubMuxLock): a Publish still in flight when the
+// publish loop paused may deliver a number the walk restores behind it, so
+// the Republish that returns it must not deliver it a second time. A number
+// the client has not delivered yet must still be delivered.
+func TestRepublishSkipsAlreadyDeliveredNotification(t *testing.T) {
+	t.Run("republished number already delivered", func(t *testing.T) {
+		c, err := NewClient("opc.tcp://example.com:4840")
+		require.NoError(t, err)
+
+		stub := &stubClient{send: recreateResponder(4711, ua.StatusOK)}
+		sub := newTestSubscription(t, c, stub, 1)
+		notifs := make(chan *PublishNotificationData, 16)
+		sub.Notifs = notifs
+
+		// The walk picks up behind the number last delivered, 41.
+		c.subMux.Lock()
+		sub.lastSeq, sub.nextSeq = 41, 42
+		c.subMux.Unlock()
+
+		// While the Republish for 42 is on the wire, the Publish that was
+		// still in flight when the publish loop paused lands and delivers
+		// 42 -- and with it everything behind it, per Part 4, 5.14.1.1.
+		inFlightPublishLands := func() {
+			c.subMux.Lock()
+			defer c.subMux.Unlock()
+			sub.lastSeq, sub.nextSeq = 42, 43
+		}
+
+		c.republishFunc = republishResponder(t, inFlightPublishLands, dataNotification(42))
+		require.NoError(t, c.sendRepublishRequests(context.Background(), sub, []uint32{42}))
+
+		select {
+		case <-notifs:
+			t.Fatal("the republished notification was delivered a second time")
+		default:
+		}
+
+		// The walk did not move the watermark back to the number it skipped.
+		c.subMux.RLock()
+		defer c.subMux.RUnlock()
+		require.Equal(t, uint32(42), sub.lastSeq)
+		require.Equal(t, uint32(43), sub.nextSeq)
+	})
+
+	t.Run("republished number not delivered yet", func(t *testing.T) {
+		c, err := NewClient("opc.tcp://example.com:4840")
+		require.NoError(t, err)
+
+		stub := &stubClient{send: recreateResponder(4711, ua.StatusOK)}
+		sub := newTestSubscription(t, c, stub, 1)
+		notifs := make(chan *PublishNotificationData, 16)
+		sub.Notifs = notifs
+
+		c.subMux.Lock()
+		sub.lastSeq, sub.nextSeq = 40, 41
+		c.subMux.Unlock()
+
+		c.republishFunc = republishResponder(t, nil, dataNotification(41))
+		require.NoError(t, c.sendRepublishRequests(context.Background(), sub, []uint32{41}))
+
+		select {
+		case <-notifs:
+		default:
+			t.Fatal("republished notification 41 was not delivered")
+		}
+
+		c.subMux.RLock()
+		defer c.subMux.RUnlock()
+		require.Equal(t, uint32(41), sub.lastSeq)
+		require.Equal(t, uint32(42), sub.nextSeq)
+	})
 }

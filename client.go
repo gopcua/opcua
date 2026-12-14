@@ -194,6 +194,18 @@ type Client struct {
 	// publishFunc is c.publish; tests replace it to hold a publish open.
 	publishFunc func(ctx context.Context) error
 
+	// republishFunc is the secure-channel exchange the republish walk runs
+	// for each Republish request; tests replace it to answer without a
+	// server.
+	republishFunc func(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error)
+
+	// publishAt records when the publish loop last sent a PublishRequest
+	// and publishSawData whether its answer carried notification data.
+	// Only the publish loop's goroutine touches them, in publish() and
+	// pacePublish(), so they need no lock. See pacePublish.
+	publishAt      time.Time
+	publishSawData bool
+
 	// wakech nudges the publish loop to re-check publishPaused. It only carries
 	// a "something may have changed" hint, never state, so wake-ups are safe to
 	// coalesce or drop.
@@ -249,6 +261,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 	c.pauseSubscriptions(context.Background())
 	c.publishFunc = c.publish
+	c.republishFunc = c.republish
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)
@@ -432,8 +445,16 @@ func (c *Client) monitor(ctx context.Context) {
 						// todo(fs): down.
 						//
 						// https://github.com/gopcua/opcua/pull/470
+						//
+						// Capture the channel before closing the
+						// connection: after the close its dispatcher
+						// spins on the dead fd until sc.Close()
+						// stops it, and this action must close the
+						// channel it orphans even if the field
+						// changes underneath it.
+						sc := c.SecureChannel()
 						c.conn().Close()
-						if sc := c.SecureChannel(); sc != nil {
+						if sc != nil {
 							sc.Close()
 							c.setSecureChannel(nil)
 						}
@@ -662,6 +683,12 @@ func (c *Client) Dial(ctx context.Context) error {
 
 	if err := sc.Open(ctx); err != nil {
 		c.conn().Close()
+		// Open started the dispatcher; close the channel it runs on or
+		// it outlives this failed attempt and spins on the connection we
+		// just closed. Close is once-only and sends no CloseSecureChannel:
+		// the channel never opened, so there is nothing to close on the
+		// wire (and the dispatcher may already have stopped on its own).
+		sc.Close()
 		return err
 	}
 	c.setSecureChannel(sc)
@@ -681,6 +708,8 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.mcancel != nil {
 		c.mcancel()
 	}
+	// Capture the channel before closing it and the connection so that a
+	// channel a racing reconnect just installed is closed, not leaked.
 	if sc := c.SecureChannel(); sc != nil {
 		sc.Close()
 		c.setSecureChannel(nil)
