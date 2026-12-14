@@ -171,6 +171,30 @@ func (c *Client) transferSubscriptions(ctx context.Context, ids []uint32) (*ua.T
 	return res, err
 }
 
+// splitTransferredSubscriptions splits subscription ids into the ones the
+// server says it transferred and the ones it did not, from the results of
+// the TransferSubscriptionsRequest for subIDs. OPC 10000-4 5.14.3.2 sizes
+// and orders the results like the request's subscriptionIds, so a response
+// with another number of results is malformed: every id goes back to
+// recreate rather than being indexed by a result position.
+func splitTransferredSubscriptions(dlog *log.Logger, subIDs []uint32, results []*ua.TransferResult) (transferred, recreate []uint32, availableSeqs map[uint32][]uint32) {
+	availableSeqs = map[uint32][]uint32{}
+	if len(results) != len(subIDs) {
+		return nil, subIDs, availableSeqs
+	}
+	for i, id := range subIDs {
+		switch results[i].StatusCode {
+		case ua.StatusBadSubscriptionIDInvalid:
+			dlog.Printf("sub %d: transfer subscription failed", id)
+			recreate = append(recreate, id)
+		default:
+			transferred = append(transferred, id)
+			availableSeqs[id] = results[i].AvailableSequenceNumbers
+		}
+	}
+	return transferred, recreate, availableSeqs
+}
+
 // republishSubscriptions sends republish requests for the given subscription id.
 func (c *Client) republishSubscription(ctx context.Context, id uint32, availableSeq []uint32) error {
 	c.subMux.RLock()

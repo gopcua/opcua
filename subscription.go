@@ -98,17 +98,21 @@ func (s *Subscription) delete(ctx context.Context) error {
 		return safeAssign(v, &res)
 	})
 
-	switch {
-	case err != nil:
+	if err != nil {
 		return err
-	case res.Results[0] == ua.StatusOK:
+	}
+	// Part 4, 5.14.8.2: the size and order of the results match
+	// the subscriptionIds in the request.
+	if err := checkResultCount(len(res.Results), 1); err != nil {
+		return err
+	}
+	if res.Results[0] == ua.StatusOK {
 		s.itemsMu.Lock()
 		s.items = make(map[uint32]*monitoredItem)
 		s.itemsMu.Unlock()
 		return nil
-	default:
-		return res.Results[0]
 	}
+	return res.Results[0]
 }
 
 func (s *Subscription) ModifySubscription(ctx context.Context, params SubscriptionParameters) (*ua.ModifySubscriptionResponse, error) {
@@ -164,6 +168,12 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 	})
 
 	if err != nil {
+		return nil, err
+	}
+
+	// Part 4, 5.13.2.2: the size and order of the results match the size
+	// and order of itemsToCreate.
+	if err := checkResultCount(len(res.Results), len(items)); err != nil {
 		return nil, err
 	}
 
@@ -240,6 +250,12 @@ func (s *Subscription) ModifyMonitoredItems(ctx context.Context, ts ua.Timestamp
 		return safeAssign(v, &res)
 	})
 	if err != nil {
+		return nil, err
+	}
+
+	// Part 4, 5.13.4.2: the size and order of the results match the size
+	// and order of itemsToModify.
+	if err := checkResultCount(len(res.Results), len(items)); err != nil {
 		return nil, err
 	}
 
@@ -500,8 +516,11 @@ func (s *Subscription) recreate_monitoredItems(ctx context.Context) error {
 
 		// Part 4, 5.13.2.2: the size and order of the results match the size
 		// and order of itemsToCreate.
-		if len(res.Results) != len(items) {
-			return errors.Errorf("sub %d: got %d results for %d monitored items", s.SubscriptionID, len(res.Results), len(items))
+		if err := checkResultCount(len(res.Results), len(items)); err != nil {
+			// wrap the status to keep the subscription id and the counts
+			// in the recreate diagnostics.
+			return errors.Errorf("sub %d: got %d results for %d monitored items: %w",
+				s.SubscriptionID, len(res.Results), len(items), err)
 		}
 
 		for i, item := range items {

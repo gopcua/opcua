@@ -21,6 +21,14 @@ exists so a reader can tell them from a behaviour nobody thought of.
 
 Some of these need more than the table says.
 
+**The transfer arm's result count is blocked with the activation fixture.**
+On this fixture the client never sends TransferSubscriptions: a session that
+survives the drop has its subscriptions republished instead, and the
+transfer step of `monitor` in `client.go` runs only when the session has to
+be recreated. So the client's reading of the transfer results - including
+the count it has to check before indexing its subscription ids by result
+position - has no stimulus here.
+
 **The failing-activation fixture is not another `runOptions` field.** `answer`
 grants every ActivateSession unconditionally, and `recordActivationFault` marks
 a whole run unscorable if the fixture ever answers one with anything but a clean

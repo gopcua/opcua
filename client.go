@@ -589,18 +589,7 @@ func (c *Client) monitor(ctx context.Context) {
 						default:
 							// otherwise, try a republish for the subscriptions that were transferred
 							// and recreate the rest.
-							for i := range res.Results {
-								transferResult := res.Results[i]
-								switch transferResult.StatusCode {
-								case ua.StatusBadSubscriptionIDInvalid:
-									dlog.Printf("sub %d: transfer subscription failed", subIDs[i])
-									subsToRecreate = append(subsToRecreate, subIDs[i])
-
-								default:
-									subsToRepublish = append(subsToRepublish, subIDs[i])
-									availableSeqs[subIDs[i]] = transferResult.AvailableSequenceNumbers
-								}
-							}
+							subsToRepublish, subsToRecreate, availableSeqs = splitTransferredSubscriptions(dlog, subIDs, res.Results)
 						}
 
 						action = restoreSubscriptions
@@ -1257,8 +1246,9 @@ func (c *Client) Call(ctx context.Context, req *ua.CallMethodRequest) (*ua.CallM
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Results) != 1 {
-		return nil, ua.StatusBadUnknownResponse
+	// Part 4, 5.12.2.2: Call answers one result per methodsToCall.
+	if err := checkResultCount(len(res.Results), 1); err != nil {
+		return nil, err
 	}
 	return res.Results[0], nil
 }
@@ -1448,6 +1438,16 @@ func safeAssign(t, ptrT interface{}) error {
 
 	// this is *ptrT = t
 	reflect.ValueOf(ptrT).Elem().Set(reflect.ValueOf(t))
+	return nil
+}
+
+// checkResultCount returns StatusBadUnknownResponse when a response carries a
+// different number of results than the request carried items. OPC 10000-4
+// sizes and orders these results like the request's items.
+func checkResultCount(got, want int) error {
+	if got != want {
+		return ua.StatusBadUnknownResponse
+	}
 	return nil
 }
 
