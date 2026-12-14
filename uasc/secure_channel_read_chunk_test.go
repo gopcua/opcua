@@ -77,8 +77,9 @@ func testReadChunkShortChunk(t *testing.T, chunk []byte, recvBufSize uint32) {
 
 // TestReadChunkReturnsAMessageTooLargeError feeds readChunk a chunk whose
 // MessageSize exceeds the receive buffer. uacp rejects it with a 'message too
-// large' error that readChunk must pass on unchanged: folding it into io.EOF
-// turns a misbehaving peer into a bare 'EOF' for the caller.
+// large' error that readChunk must keep recognizable: it is fatal (the chunk
+// stream is desynchronized, see errReadHeaderFailed), and folding it into
+// io.EOF would turn a misbehaving peer into a bare 'EOF' for the caller.
 func TestReadChunkReturnsAMessageTooLargeError(t *testing.T) {
 	serverTCP, clientTCP := newTestTCPConnPair(t)
 	defer serverTCP.Close()

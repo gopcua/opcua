@@ -10,8 +10,9 @@ properties of the server's own call graph: the re-entrancy of its
 notification path and the locking around its namespaces. The fourth
 row keeps both halves real for the other reason: what it scores is the
 pair's survival of the secure channel's token renewals, and the
-answer that decides it — the in-tree server hands each renewal the
-same TokenId again — is the real server's own, so a scripted peer put
+answer that decides it — the server this row was written against
+handed each renewal the same TokenId again, since fixed — is the real
+server's own, so a scripted peer put
 in its place would score the script, the very thing the opening
 sentence forbids. Item 3's reading here is therefore the
 shared fixture in `harness.go`, which brings up the server, the
@@ -28,7 +29,7 @@ not worked around.
 The package name is `server`, as the directory is; the production package
 `github.com/gopcua/opcua/server` is a different import path.
 
-This package has two pieces of machinery of its own:
+This package has three pieces of machinery of its own:
 
 - **A wall clock scores a wedge.** A hung goroutine cannot be observed
   in-process except by outliving a deadline, so the write-half rows give
@@ -40,6 +41,20 @@ This package has two pieces of machinery of its own:
   took a further ~30s in cleanup, because `srv.Close` waits on the very
   locks the wedge holds - so the deadline's failure line is the row's
   verdict and the cleanup lag after it is not a second failure.
+- **A raw UACP peer scores the opening exchange.** The two OpenSecureChannel
+  rows need a client that sends what no in-tree client sends: an OPN
+  carrying a live session's AuthenticationToken (gopcua's client always
+  sends a null one, minted by `newRequestMessage` in
+  `uasc/secure_channel_instance.go`), or a malformed OPN - one whose
+  asymmetric security header names a security policy but carries no
+  sender certificate, the certificate that header requires (gopcua's
+  client always sends a well-formed one). The row supplies its own raw half - `dialOPNPeer`
+  in harness.go dials the endpoint and completes the HEL/ACK exchange,
+  and the row writes its OPN chunk by hand - so the server under test is
+  still the in-tree production server, and what the raw half reads back
+  is the server's own answer, with the frame's message type taken off
+  the wire. The rows that use it score behaviour and not bytes, like the
+  write-half rows.
 - **A race is scored in a child process.** The Go race detector fails
   the test binary itself when it reports — measured: a run of the race
   row failed with `WARNING: DATA RACE` from the runtime, with none of
@@ -86,8 +101,10 @@ two token renewals and two expiries of old tokens — and a symmetric bug
 on both halves is invisible to it. It is not a delivery score and
 asserts no value that crossed the wire; it is the regression guard for
 a secure channel change that every other row passes, because the
-defect it guards against only appears when a real gopcua server's
-renewal answer — the same TokenId again — meets the client's own
+defect it was written against only appears when a real gopcua server's
+renewal answer — the same TokenId again, since fixed; the fifth row
+holds the server's own token lifecycle against a scripted client that
+can read the TokenIds off the wire — meets the client's own
 expiry of the old token, and no scripted peer holds that answer. The
 client-side obligations behind it are held row by row in
 `../securechannel`, whose expired-token row carries the knownBug for
@@ -137,8 +154,13 @@ One constant stands per row below, declared inside its test function.
 | `read_while_writing_is_race_free_test.go` | `knownBug` stands: `MapNamespace.Attribute` reads `ns.Data` without the namespace lock (`server/namespace_map.go:195 and :256`) while `SetValue` writes it under the lock. Measured 2026-11-05: `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/`. |
 | `setvalue_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.41s under `-race`). It exists to catch the regression the fix for the row above invites: with an RLock added to `Attribute` — the obvious fix — `SetValue` wedges (measured, 6.35s, "did not return within 5s"). |
 | `setattribute_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.45s under `-race`). Same guard, at the call site a client Write lands on. |
-| `client_keeps_working_across_token_renewals_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-16, 17.1s, all three policy arms). It exists to catch a secure channel change that passes every other row and every unit test: an expiry keyed by the secure channel id instead of the token id empties the very bucket the chunk dispatch reads, and because the in-tree server answers each renewal with the same TokenId, the wipe takes the renewed token too — every response after an expiry is then dropped until the next renewal. Measured with that mutant applied: every arm's Read at the first expiry fails, `EOF` on this tree, `StatusBadTimeout` on one that drops silently instead of closing. |
+| `client_keeps_working_across_token_renewals_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-16, 17.1s, all three policy arms; re-measured 2026-12-01 against the server that mints a new token per renewal, 17.4s, all arms). It exists to catch a secure channel change that passes every other row and every unit test: an expiry keyed by the secure channel id instead of the token id empties the very bucket the chunk dispatch reads, and against the server this row was measured against — one that answered each renewal with the same TokenId, since fixed — the wipe took the renewed token too, so every response after an expiry was dropped until the next renewal. Measured with that mutant applied: every arm's Read at the first expiry fails, `EOF` on this tree, `StatusBadTimeout` on one that drops silently instead of closing. |
+| `renewal_issues_a_new_security_token_test.go` | no constant; the fix landed with the row (measured 2026-12-01, 0.4s, both arms; against the unfixed tree, 3 of 3 runs red: every RENEW answered with the ISSUE's TokenId, and under Basic256Sha256 Sign the GetEndpoints under the previous token was never answered inside its grace window). It scores the server's own token lifecycle — a scripted UASC-level client renews twice and reads the TokenIds off the wire, then sends under the previous token. Its verdict rests on bytes decoded by gopcua's own codecs, so a bug symmetric on both halves is invisible to it; the row's header says so, the same caveat the fourth row carries. |
 | `delete_monitored_items_on_a_deleted_subscription_answers_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-26, 0.09s, without `-race`; this machine has no C toolchain for it). It exists to catch the two crashes its header describes, both measured with the tree this branch started from: `CreateSubscription` with a requested interval of 0 dies in `panic: non-positive interval for NewTicker`, and `DeleteMonitoredItems` on a deleted subscription's item dies in the nil dereference at the unknown-id branch. Its delivery checks score delivery and not bytes, like the write-half rows'; no encoding row exists for them to name either. |
+| `open_secure_channel_with_a_session_token_answers_test.go` | no constant; landed with the fix that stopped uasc rejecting an OPN whose RequestHeader carries a non-null AuthenticationToken (uasc/secure_channel.go). Measured before the fix, on the tree this branch started from: silence - the read of the answer timed out at respond, 3 of 3 runs. |
+| `refused_open_secure_channel_is_answered_test.go` | no constant; landed with the fix that answers a refused OPN - a malformed one, missing the sender certificate its security policy requires - with the UACP Error message and the connection's close (uasc/secure_channel.go). Measured before the fix: the same silence, 3 of 3 runs. The row pins the fix's choice of the transport's Error message over a ServiceFault. No row anywhere scores the client half of the exchange yet - how a gopcua client handles the Error message this row's server sends; `../reconnect`'s `retry_delay_after_failed_open_test.go` does not hold it, because its scripted server closes the refused connection bare, without an Error message, and that row measures only the delay between the client's retries. |
+| `browse_returns_references_with_null_fields_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-12, 0.10s, without `-race`; this machine has no C toolchain for it). It exists to catch the Browse of `server/namespace_node.go` dropping every stored reference with a nil BrowseName, DisplayName or TypeDefinition - the check blamed an encoder that has encoded nils as their null values since opcua #956, so its removal is what the row keeps measured - and, since 2026-12-12, to catch the target lookup behind the remaining guard panicking on a reference whose `ExpandedNodeID` holds a nil inner `NodeID`: before that guard covered the empty `ExpandedNodeID`, the row's browse died in `Server.Node`'s nil dereference. Its null checks score delivery and not bytes; the literal bytes they rest on are held by `../encoding/reference_description_with_nil_fields_encodes_test.go`. |
+| `malformed_chunk_closes_the_connection_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-01, green 3/3 in 0.45s under `-count=3`, without `-race`; this machine has no C toolchain for it). It exists to catch the half-open connection its header describes, the one commit 9ef1f9a ("server: close a secure channel when its connection ends or fails") closed: measured with that commit reverted the row is red 3/3, every arm ending in "the server left the connection open after a chunk it could not decode: the client's read ended with read tcp 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close, within 5s". Its verdict rests on bytes from outside gopcua - the raw client's chunk is written by hand in the row - and the clauses it quotes (OPC 10000-6 v1.05 §7.1.5, §6.7.7) were fetched from reference.opcfoundation.org, so unlike the older rows' citations they are checkable. |
 
 The constant in `read_while_writing_is_race_free_test.go` is expected to
 be closed by a change to `Attribute`'s locking. The two write-half rows

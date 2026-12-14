@@ -48,6 +48,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -122,6 +123,11 @@ type recorder struct {
 	requests []requestRecord
 	accepts  []time.Time // when each connection was accepted, refused ones included
 
+	// publishes is how many Publish requests have been recorded so far, so
+	// a scenario watching a run that has not ended can ask for one number
+	// rather than a scan of the whole request log under the lock.
+	publishes int
+
 	// heldOnCommand is a copy of runOptions.HeldPublishOnCommand. The
 	// writes to subsDeleted and subsRecreated check it, and heldAnswered is
 	// set only by answerHeldPublish, which only a run with the option calls,
@@ -132,6 +138,15 @@ type recorder struct {
 	// the server was holding, so publishStep hands fresh data out again:
 	// the stream the HeldPublishOnCommand run stops is the one it restarts.
 	heldAnswered bool
+	// resendOnDrop is a copy of runOptions.ResendsUnackedSeq; see that
+	// field. The re-send publishStep issues reads it, and nothing else: a
+	// run without the option never reaches that arm.
+	resendOnDrop bool
+	// resendDone is set once the re-send has gone out, so the re-send
+	// happens once per run, and resentSeq is the sequence number it
+	// re-sent, and zero until it has gone out.
+	resendDone bool
+	resentSeq  uint32
 	// dropStarted is set just before the connection is closed, so a client
 	// that redials the instant it sees the reset is already refused.
 	dropStarted bool
@@ -144,6 +159,14 @@ type recorder struct {
 	// delivery the drop caused. A connection accepted before dropAt is not a
 	// reconnection attempt.
 	dropAt time.Time
+
+	// hungUp is how many held-silent connections the client ended itself;
+	// see holdSilent for why only the client's end counts while the run
+	// is going. (The scenario's own client Close, which runs before the
+	// cancel its defers pair with it, can end the attempt still in flight
+	// once the gates have already read their counts; nothing scored reads
+	// the counter after that, so the extra count is invisible.)
+	hungUp int
 
 	lastSeq        uint32   // highest notification sequence created so far
 	seqAtDrop      uint32   // lastSeq when the drop was applied
@@ -241,6 +264,17 @@ func (o *recorder) deliveryCount() int {
 	return len(o.deliveries)
 }
 
+// publishCount is how many Publish requests the server has recorded so far.
+// Unlike the runRecord a row reads, it counts a run that is still going: a
+// scenario that watches its own stream while it runs polls it, as
+// runImmediateKeepaliveScenario does to see the stream go live and to see it
+// was still live when its scored window closed.
+func (o *recorder) publishCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.publishes
+}
+
 // recordRequest takes the decoded request, so the call site does not need to
 // know which services carry something worth keeping.
 func (o *recorder) recordRequest(connID int, req ua.Request) {
@@ -265,6 +299,7 @@ func (o *recorder) recordRequest(connID int, req ua.Request) {
 	// subscription id is checked because a Publish carries whatever the
 	// client put in it, and only this subscription's queue is being read.
 	if rr.Service == "PublishRequest" {
+		o.publishes++
 		for _, a := range rr.Acks {
 			if a.SubID == SubID {
 				if o.acked == nil {
@@ -419,6 +454,48 @@ func (o *recorder) seqCreatedAtDrop() uint32 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.seqAtDrop
+}
+
+// acceptsAfterDrop is how many connections the server has accepted since the
+// drop was commanded, counting a run that is still going the way a scenario
+// watching its own stream polls publishCount. It reads the line recorder.dropAt
+// draws -- "a connection accepted before dropAt is not a reconnection
+// attempt" -- so this and the frozen record's AcceptedAt count the same
+// accepts, and while no drop has started it is zero: no accept is after a
+// drop that has not happened.
+func (o *recorder) acceptsAfterDrop() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.dropStarted {
+		return 0
+	}
+	n := 0
+	for _, a := range o.accepts {
+		if a.After(o.dropAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// recordSilentHangup is holdSilent's one mutation: the client ended a
+// connection the run was holding silent.
+func (o *recorder) recordSilentHangup() {
+	o.mu.Lock()
+	o.hungUp++
+	o.mu.Unlock()
+}
+
+// silentHangups is how many connections the run held silent that the client
+// has since ended itself. While the run is going, that is the wire's own
+// record of an open that ran out its request timeout -- the server holds
+// the connection open and answers nothing, so nothing but the client's
+// abandoned attempt can end it -- and a scenario watching its own run polls
+// it to see a timeout happen.
+func (o *recorder) silentHangups() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hungUp
 }
 
 func (o *recorder) isActivated(connID int) bool {
@@ -642,6 +719,23 @@ func (o *recorder) publishStep(connID int) (seq uint32, hold bool) {
 	// two flags are read only under heldOnCommand, so a run without the
 	// option sees the answer publishStep has always given.
 	if o.dropApplied || o.heldOnCommand && (o.heldAnswered || o.subsRecreated) {
+		// The re-send is the ResendsUnackedSeq run's one backward step: the
+		// number it hands back is the last one the client received before
+		// the drop, whose acknowledgement went over the wire inside the
+		// Publish this server is holding the answer to, so the drop took
+		// the acknowledgement with it and the notification is still in the
+		// retransmission queue; see that option. It creates nothing, so
+		// lastSeq does not move, it answers the first Publish the server
+		// answers after the drop, and it happens once: every later Publish
+		// is answered with fresh data again. The heldSeq > 1 guard keeps
+		// the zero value of ResentSeq meaning "nothing re-sent": the
+		// re-send is heldSeq - 1, so a withheld first notification has no
+		// earlier number to re-send, and the arm leaves ResentSeq zero.
+		if o.dropApplied && o.resendOnDrop && !o.resendDone && o.heldSeq > 1 {
+			o.resendDone = true
+			o.resentSeq = o.heldSeq - 1
+			return o.resentSeq, false
+		}
 		o.lastSeq++
 		return o.lastSeq, false
 	}
@@ -682,6 +776,7 @@ func (s *server) snapshot(out *runRecord) {
 	out.AcceptedAt = append([]time.Time(nil), o.accepts...)
 	out.HeldSeq = o.heldSeq
 	out.LastSeq = o.lastSeq
+	out.ResentSeq = o.resentSeq
 	out.SeqAtRecreate = o.seqAtRecreate
 	out.RecreateAfter = o.recreateAfter
 	out.ActivationFaulted = o.activationFaulted
@@ -738,6 +833,13 @@ type runRecord struct {
 	// and on the default server the two disagree on purpose; see
 	// answerableSeqs.
 	Offered []uint32
+	// ResentSeq is the sequence number the server re-sent after the drop
+	// under ResendsUnackedSeq -- the last one the client received before
+	// it, whose acknowledgement went over the wire inside the Publish the
+	// server was holding -- and zero on every other run, and on that one
+	// too whenever no Publish arrived after the drop for the server to
+	// answer.
+	ResentSeq uint32
 	// SeqAtRecreate is the highest sequence number the server had created when
 	// the client's first CreateSubscription after the drop arrived, and zero
 	// when no such request arrived. A notification above it was created for
@@ -976,7 +1078,7 @@ func newServer(ctx context.Context, opts runOptions) (*server, error) {
 		return nil, err
 	}
 	s := &server{
-		rec:      &recorder{heldOnCommand: opts.HeldPublishOnCommand},
+		rec:      &recorder{heldOnCommand: opts.HeldPublishOnCommand, resendOnDrop: opts.ResendsUnackedSeq},
 		ln:       ln,
 		endpoint: "opc.tcp://" + ln.Addr().String(),
 		dropCh:   make(chan struct{}, 1),
@@ -1087,6 +1189,13 @@ func (s *server) acceptLoop(ctx context.Context) {
 			continue
 		}
 		s.rec.recordConn()
+		// The silence is armed by the drop having started, the same line
+		// RefuseAfterDrop reads below, so a redial the instant the client
+		// sees the reset already meets it.
+		if s.opts.SilentAfterDrop && s.rec.isDropStarted() {
+			go s.holdSilent(ctx, c)
+			continue
+		}
 		// The Hello/Acknowledge handshake is already done, so closing here
 		// fails the client's OpenSecureChannel.
 		if s.opts.RefuseAfterDrop && s.rec.isDropStarted() {
@@ -1098,6 +1207,34 @@ func (s *server) acceptLoop(ctx context.Context) {
 		s.conns[connID] = c
 		s.mu.Unlock()
 		go s.serve(ctx, connID, c)
+	}
+}
+
+// holdSilent holds a connection the run has gone silent on: it reads and
+// discards everything the client sends and answers nothing, for as long as
+// the run goes on. The read is the hold -- the connection stays open and the
+// client's writes are consumed, so the only end it can meet is one of the two
+// ends choosing it, and the hold names which. The client hanging up is
+// recorded, because while the run is going the server has answered nothing
+// and the client has closed the connection itself, its open having run out
+// the request timeout; the run ending is the scenario's own close and
+// records nothing.
+func (s *server) holdSilent(ctx context.Context, c *uacp.Conn) {
+	defer c.Close() // releases the discard read when the run ends
+	hungUp := make(chan struct{})
+	go func() {
+		defer close(hungUp)
+		buf := make([]byte, 4096)
+		for {
+			if _, err := c.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-hungUp:
+		s.rec.recordSilentHangup()
+	case <-ctx.Done():
 	}
 }
 
@@ -1148,6 +1285,14 @@ func (s *server) serve(ctx context.Context, connID int, c *uacp.Conn) {
 			continue
 		}
 		if _, isPublish := req.(*ua.PublishRequest); isPublish {
+			// AnswersPublishesAtOnce is the broken server: the answer leaves
+			// the moment the request arrives, so nothing on the server paces
+			// the stream and the client's own request rate is the only brake
+			// on it. See the option.
+			if s.opts.AnswersPublishesAtOnce {
+				send(msg.RequestID, resp)
+				continue
+			}
 			// Paced off the receive path: the response goes out from a timer
 			// of its own, so a Publish waiting out publishPacing delays no
 			// other request queued on this connection. It used to sleep here,
@@ -1595,12 +1740,75 @@ type runOptions struct {
 	// none of this changes what gopcua is scored on. The run shape is the
 	// test's own rather than runScenario's, because that one is the drop's.
 	HeldPublishOnCommand bool
+	// AnswersPublishesAtOnce makes the server answer every Publish the
+	// moment it arrives, instead of publishPacing later. This is not a
+	// conforming server: OPC 10000-4 §5.14.1.1(c) has one queue each Publish
+	// and answer at most one per Subscription per publishing cycle ("Publish
+	// requests are normally queued to the Session as they are received, and
+	// one is de-queued and processed by a Subscription related to this
+	// Session for each publishing cycle, if there are Notifications to
+	// report"), and §5.14.5.1 makes that queueing
+	// the expectation the client's request rate rests on ("It is expected
+	// that the Publish requests are queued in the Server") while allowing the
+	// client to send at whatever rate it likes ("the Client may wish to issue
+	// a Publish request immediately after creating a Subscription, and
+	// thereafter, immediately after receiving a Publish response"). This
+	// server also never returns Bad_TooManyPublishRequests, §5.14.5.1's own
+	// brake on an unbounded request rate. §5.14.1.1 has a Client be
+	// prepared for the answers regardless ("A Client shall be prepared for
+	// receiving Publish responses for a Subscription more frequently than the
+	// corresponding publishing interval"), and the row that owns this option
+	// scores that preparedness: with nothing on the server pacing or refusing
+	// the stream, the client's request rate is the only brake left. Servers
+	// that answer every Publish at once exist; the row exists because one of
+	// them was measured burning a client core. The default answers stay
+	// paced, because every other run in this package holds a Publish or
+	// answers one per publishing cycle, and would otherwise flood its own
+	// request log the way the publishPacing comment describes.
+	AnswersPublishesAtOnce bool
+	// SilentAfterDrop makes the server go silent once the drop has started:
+	// every connection it accepts from then on completes the
+	// Hello/Acknowledge handshake and is then held open with no answer,
+	// reading and discarding everything the client sends, so the client's
+	// OpenSecureChannel runs out its request timeout against a connection
+	// that is alive on the server's side. The hold is a silence and not a
+	// close because a close is a different test: a connection the server
+	// closes hands the client io.EOF and the client tears the channel down
+	// itself, which is RefuseAfterDrop's server; a connection the server
+	// holds leaves the channel's fate to the client alone, and that is the
+	// behaviour the rows that own this option score.
+	//
+	// NOT-TESTED.md names the capability in its table -- "a run that goes
+	// silent without closing the transport" -- and the behaviour that table
+	// row blocks stays blocked even with this option, for the reason the
+	// same file's keep-alive paragraph gives: that row needs a stream that
+	// stalls while the subscription's own connection is live, and readings
+	// that are not anchored on DropAt and DropConn, while this silence arms
+	// only after a drop -- so it is a reconnect attempt's open that meets
+	// it, never a held Publish. It cannot be combined with RefuseAfterDrop,
+	// which ends every post-drop connection at once while this holds each
+	// one open.
+	SilentAfterDrop bool
 	// ReconnectInterval is the client's wait between reconnection attempts;
 	// zero means 100ms.
 	ReconnectInterval time.Duration
 	// Settle is how long to wait after the drop before snapshotting; zero means
 	// settleDefault.
 	Settle time.Duration
+	// ResendsUnackedSeq has the server answer the first Publish it answers
+	// after the drop with the last notification the client received before
+	// it, instead of a fresh one. That notification's acknowledgement went
+	// over the wire inside the Publish the server is holding the answer to,
+	// and the drop took the connection before that Publish was answered, so
+	// the acknowledgement never took effect and the notification is still
+	// in the server's retransmission queue: OPC 10000-4 §5.14.1.1 has the
+	// server keep an unacknowledged notification available for
+	// retransmission, and §5.14.1.4 identifies a notification by its
+	// sequence number, so what the client receives is a repeat of one it
+	// already delivered and not a new notification. The stream goes on with
+	// fresh numbers after it. It cannot be combined with NoRetransmissionQueue,
+	// whose server keeps no retransmission queue to re-send out of.
+	ResendsUnackedSeq bool
 }
 
 // runScenario drives one reconnect scenario against the scripted server and
@@ -1630,6 +1838,18 @@ func runScenario(opts runOptions) runRecord {
 			"acknowledge nothing, and RejectsFirstAck answers the acknowledgements after the first " +
 			"with Good, which tells it the opposite, so the server would have been telling the " +
 			"client two different things"
+		return out
+	}
+	if opts.ResendsUnackedSeq && opts.NoRetransmissionQueue {
+		out.HarnessErr = "ResendsUnackedSeq re-sends out of a retransmission queue and " +
+			"NoRetransmissionQueue is the server that keeps none, so the server would " +
+			"have been telling the client two different things"
+		return out
+	}
+	if opts.SilentAfterDrop && opts.RefuseAfterDrop {
+		out.HarnessErr = "SilentAfterDrop holds every connection accepted after the drop open " +
+			"and answers nothing, and RefuseAfterDrop closes each at once, so the server would " +
+			"have been telling the client two different things"
 		return out
 	}
 	if opts.Settle == 0 {
@@ -1757,4 +1977,116 @@ func runScenario(opts runOptions) runRecord {
 
 	srv.snapshot(&out)
 	return out
+}
+
+// waitOn polls ok until it holds and returns "" then, or the reason when the
+// deadline passes first.
+func waitOn(reason string, ok func() bool) string {
+	deadline := time.After(10 * time.Second)
+	for !ok() {
+		select {
+		case <-deadline:
+			return reason
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
+// The silent-dial rows -- open_times_out_is_torn_down_test.go and
+// retrying_against_a_silent_server_accumulates_nothing_test.go -- score
+// what a wire record cannot carry: a channel whose open never completed
+// leaves no request on the log, and the goroutine it leaves behind is the
+// whole behaviour. Their witness is here, and the two rows share it.
+const (
+	// silentRequestTimeout is the RequestTimeout the silent-dial rows give
+	// the client they score. It is how long an open against the post-drop
+	// silence takes to fail, so it sets the pace of both rows' runs: one
+	// timeout per attempt, and a reconnect interval shorter than it
+	// between attempts.
+	silentRequestTimeout = 1 * time.Second
+
+	// silentDialTimeout is the DialTimeout the silent-dial rows give the
+	// client they score. A connect that failed in its handshake instead
+	// of its open ran to this and never created a channel, so it is also
+	// the ceiling on a scored connect: at or past it the run declined,
+	// having asked no teardown of the client.
+	silentDialTimeout = 3 * time.Second
+
+	// teardownGrace is how long a secure channel dispatcher that is on its
+	// way out may take to be gone, once the client that started it has been
+	// closed. It is the bound the silent-dial rows score their teardown
+	// within; a dispatcher still running past it has outlived every
+	// teardown the client owes, which is the leak.
+	teardownGrace = 5 * time.Second
+
+	// dispatcherStackMark identifies a secure channel dispatcher goroutine
+	// in a stack dump. The module path prefix may vary; the
+	// package-qualified function name does not.
+	dispatcherStackMark = "uasc.(*SecureChannel).dispatcher("
+)
+
+// dispatcherCount returns how many secure channel dispatcher goroutines are
+// running and the stack dump it counted them in. The witness counts
+// goroutines, never CPU: a leaked dispatcher spins and burns a core, but a
+// core is the machine's to account for and a goroutine is the client's own
+// resource, alive or gone.
+func dispatcherCount() (n int, dump string) {
+	buf := make([]byte, 1<<20)
+	for {
+		written := runtime.Stack(buf, true)
+		if written < len(buf) {
+			dump := string(buf[:written])
+			return strings.Count(dump, dispatcherStackMark), dump
+		}
+		buf = make([]byte, 2*len(buf)) // the dump did not fit: grow and retry
+	}
+}
+
+// dispatcherBlock returns the first whole goroutine stack of dump that is
+// running a secure channel dispatcher, the one a failure reports as its
+// evidence. It returns the empty string when there is none.
+func dispatcherBlock(dump string) string {
+	at := strings.Index(dump, dispatcherStackMark)
+	if at < 0 {
+		return ""
+	}
+	// The dump runs whole goroutine blocks together, "goroutine N ..."
+	// separated by a blank line, so the block the dispatcher is in runs from
+	// the goroutine header above the mark to the next one below it.
+	start := strings.LastIndex(dump[:at], "\ngoroutine ")
+	if start < 0 {
+		start = 0 // the dispatcher is in the dump's first block
+	} else {
+		start++
+	}
+	if end := strings.Index(dump[start:], "\n\ngoroutine "); end >= 0 {
+		return dump[start : start+end]
+	}
+	return dump[start:]
+}
+
+// dispatchersSettle waits for the count of secure channel dispatcher
+// goroutines to come back down to baseline and reports how many are still
+// above it once grace has passed. It is the scored bound of the two
+// silent-dial rows and not a liveness gate, which is why it is not waitOn:
+// waitOn's deadline is the suite's own ten seconds for a stream to come
+// live, while grace is the row's own name for how long a teardown may take.
+// The rows count against a baseline of their own run rather than against
+// zero, because a dispatcher some earlier test leaked is alive in the count
+// the whole run through and is none of this run's to answer for. The dump
+// comes back with the count so the failure that reports it can show one
+// dispatcher whole.
+func dispatchersSettle(baseline int, grace time.Duration) (left int, dump string) {
+	deadline := time.Now().Add(grace)
+	for {
+		now, d := dispatcherCount()
+		if now <= baseline {
+			return 0, ""
+		}
+		if time.Now().After(deadline) {
+			return now - baseline, d
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

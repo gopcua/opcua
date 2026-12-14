@@ -124,14 +124,26 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 			val.Value = &ua.DataValue{}
 			val.Value.Status = ua.StatusBad
 			val.Value.EncodingMask |= ua.DataValueStatusCode
-			item.Sub.NotifyChannel <- val
+			notify(item.Sub, val)
 			continue
 		}
 		dv := ns.Attribute(n, item.Req.ItemToMonitor.AttributeID)
 		val.Value = dv
-		item.Sub.NotifyChannel <- val
+		notify(item.Sub, val)
 	}
 
+}
+
+// notify hands val to the subscription's background task, or drops it once that task has
+// returned.
+//
+// Once the task has returned, nothing reads NotifyChannel any more, so a plain
+// send would block forever.
+func notify(sub *Subscription, val *ua.MonitoredItemNotification) {
+	select {
+	case sub.NotifyChannel <- val:
+	case <-sub.done:
+	}
 }
 
 func (s *MonitoredItemService) NextID() uint32 {
