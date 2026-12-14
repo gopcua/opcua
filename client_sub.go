@@ -9,6 +9,7 @@ import (
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
+	"github.com/gopcua/opcua/internal/servicefault"
 	"github.com/gopcua/opcua/stats"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -613,7 +614,7 @@ func (c *Client) publish(ctx context.Context) error {
 
 	// send the next publish request
 	// note that res contains data even if an error was returned
-	res, err := c.sendPublishRequest(ctx)
+	res, fault, err := c.sendPublishRequest(ctx)
 	stats.RecordError(err)
 	switch {
 	case err == io.EOF:
@@ -656,6 +657,34 @@ func (c *Client) publish(ctx context.Context) error {
 		// We should pause publishing until a subscription has been created
 		dlog.Printf("error: no subscriptions but the publishing loop is still running: %s", err)
 		return err
+
+	case fault != ua.StatusOK && !servicefault.ChannelLost(fault):
+		// The fault is the server's answer to this Publish alone
+		// (OPC 10000-4 §5.3): the statuses that take the channel or the
+		// session away are handled above or park below, and every other
+		// one - Bad_TooManyOperations, Bad_ServiceUnsupported and their
+		// like - leaves both usable, so slow down and keep publishing
+		// rather than parking the loop, which nothing but a later
+		// Subscribe or reconnect would resume.
+		// res is set only when the server answered with a PublishResponse
+		// body carrying a Bad ServiceResult; a real ServiceFault body
+		// never assigns into it.
+		if res != nil {
+			if res.SubscriptionID == 0 {
+				c.notifyAllSubscriptionsOfError(ctx, err)
+			} else {
+				c.notifySubscriptionOfError(ctx, res.SubscriptionID, err)
+			}
+		}
+		// The one-second pause is a flat retry on purpose, matching
+		// the Bad_TooManyPublishRequests arm above, so a server that
+		// faults every Publish gets one Publish a second.
+		dlog.Printf("error: continuing publish loop: %s", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 
 	case err != nil && res != nil:
 		// irrecoverable error
@@ -755,7 +784,7 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 	})
 }
 
-func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {
+func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, ua.StatusCode, error) {
 	dlog := debug.NewPrefixLogger("publish: ")
 
 	c.subMux.RLock()
@@ -769,10 +798,21 @@ func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, e
 
 	dlog.Printf("PublishRequest: %s", debug.ToJSON(req))
 	var res *ua.PublishResponse
+	// fault is the ServiceResult the answer carried when the server
+	// faulted this Publish, and StatusOK when it answered with anything
+	// else or with nothing at all. The secure channel hands the response
+	// to this handler and the status to the caller, so this is the one
+	// place both are visible.
+	var fault ua.StatusCode
 	err := c.sendWithTimeout(ctx, req, c.publishTimeout(), func(v ua.Response) error {
+		if v != nil {
+			if h := v.Header(); h != nil && h.ServiceResult != ua.StatusOK {
+				fault = h.ServiceResult
+			}
+		}
 		return safeAssign(v, &res)
 	})
 	stats.RecordError(err)
 	dlog.Printf("PublishResponse: %s", debug.ToJSON(res))
-	return res, err
+	return res, fault, err
 }
