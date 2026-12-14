@@ -23,7 +23,7 @@ import (
 // the channel once the old token expires.
 func TestRenewRefusesAChangedChannelID_Part4_562(t *testing.T) {
 	t.Run("renewal answered with the same channel id succeeds", func(t *testing.T) {
-		s, peer := newRenewalTestChannel(t)
+		s, peer := newRenewalPeerChannel(t)
 
 		answered := peer.answerRenewalAsync(t, 1, 3)
 		require.NoError(t, s.renew(s.activeInstance), "a renewal answered with the channel's own id must succeed")
@@ -35,7 +35,7 @@ func TestRenewRefusesAChangedChannelID_Part4_562(t *testing.T) {
 	})
 
 	t.Run("renewal answered with another channel id is refused", func(t *testing.T) {
-		s, peer := newRenewalTestChannel(t)
+		s, peer := newRenewalPeerChannel(t)
 
 		answered := peer.answerRenewalAsync(t, 2, 3)
 		err := s.renew(s.activeInstance)
@@ -52,12 +52,12 @@ func TestRenewRefusesAChangedChannelID_Part4_562(t *testing.T) {
 	})
 }
 
-// newRenewalTestChannel returns a client SecureChannel with one active
+// newRenewalPeerChannel returns a client SecureChannel with one active
 // token on channel 1, and a peer that answers the client's OpenSecureChannel
 // requests. Each test builds a fresh channel, so its request-id and
 // sequence-number counters start from their construction-time seeds
 // and nothing leaks between the two subtests.
-func newRenewalTestChannel(t *testing.T) (*SecureChannel, *renewalPeer) {
+func newRenewalPeerChannel(t *testing.T) (*SecureChannel, *renewalPeer) {
 	t.Helper()
 
 	serverTCP, clientTCP := newTestTCPConnPair(t)
