@@ -237,23 +237,8 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 			req.RetransmitSequenceNumber,
 		)
 
-		s := c.Session()
-		if s == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadSessionClosed
-		}
-
-		sc := c.SecureChannel()
-		if sc == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadNotConnected
-		}
-
 		debug.Printf("RepublishRequest: req=%s", debug.ToJSON(req))
-		var res *ua.RepublishResponse
-		err := sc.SendRequest(ctx, req, c.Session().resp.AuthenticationToken, func(v ua.Response) error {
-			return safeAssign(v, &res)
-		})
+		res, err := c.republishFunc(ctx, req)
 		debug.Printf("RepublishResponse: res=%s err=%v", debug.ToJSON(res), err)
 
 		switch {
@@ -279,12 +264,25 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 			// Process the republished notification and advance sequence number
 			if res.NotificationMessage != nil {
-				c.notifySubscription(ctx, sub, res.NotificationMessage)
+				// A Publish still in flight when the publish loop paused
+				// may have delivered this number already, or a number
+				// past the ones this walk restores. Hold the lock the
+				// publish loop writes these fields under to discard a
+				// repeat and to move the watermark forward only: moved
+				// backwards, it would let a later re-send of that higher
+				// number pass the already-delivered check and be
+				// delivered twice. The lock is not held across the
+				// delivery below: the channel the application reads can
+				// wait.
 				c.subMux.Lock()
-				sub.lastSeq = res.NotificationMessage.SequenceNumber
-				sub.nextSeq = sub.lastSeq + 1
+				dup := seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber)
+				sub.advanceSeq_NeedsSubMuxLock(res.NotificationMessage.SequenceNumber)
 				nextSeq = sub.nextSeq
 				c.subMux.Unlock()
+
+				if !dup {
+					c.notifySubscription(ctx, sub, res.NotificationMessage)
+				}
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
 
 				if len(availableSeq) > 0 && !slices.Contains(availableSeq, nextSeq) {
@@ -296,6 +294,29 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 		time.Sleep(time.Second)
 	}
+}
+
+// republish sends req on the client's secure channel and returns its
+// answer. It is the default republishFunc; tests replace that to answer
+// without a server.
+func (c *Client) republish(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error) {
+	s := c.Session()
+	if s == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadSessionClosed
+	}
+
+	sc := c.SecureChannel()
+	if sc == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadNotConnected
+	}
+
+	var res *ua.RepublishResponse
+	err := sc.SendRequest(ctx, req, s.resp.AuthenticationToken, func(v ua.Response) error {
+		return safeAssign(v, &res)
+	})
+	return res, err
 }
 
 // registerSubscription_NeedsSubMuxLock registers a subscription while subMux is held.
@@ -719,8 +740,12 @@ func (c *Client) publish(ctx context.Context) error {
 		c.publishSawData = len(res.NotificationMessage.NotificationData) > 0
 
 		// handle the publish response for a specific subscription
-		c.handleNotification_NeedsSubMuxLock(sub, res)
+		dup := c.handleNotification_NeedsSubMuxLock(sub, res)
 		c.subMux.Unlock()
+
+		if dup {
+			return nil
+		}
 
 		c.notifySubscription(ctx, sub, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
@@ -762,14 +787,28 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 	dlog.Printf("notAcked=%v", notAcked)
 }
 
-func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) {
+func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) (alreadyDelivered bool) {
 	dlog := debug.NewPrefixLogger("publish: sub %d: ", res.SubscriptionID)
 
 	// keep-alive message
 	if len(res.NotificationMessage.NotificationData) == 0 {
 		// todo(fs): do we care about the next sequence number?
 		sub.nextSeq = res.NotificationMessage.SequenceNumber
-		return
+		return false
+	}
+
+	// The server re-sends a notification whose acknowledgement never took
+	// effect, e.g. because the connection dropped while it was in flight
+	// (Part 4, 5.14.1.1). Acknowledge the repeat, so the server can drop it
+	// from its retransmission queue, but do not deliver it twice.
+	if seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber) {
+		dlog.Printf("error: notif %d was already delivered, last notif was %d. Acknowledging and discarding it",
+			res.NotificationMessage.SequenceNumber, sub.lastSeq)
+		c.pendingAcks = append(c.pendingAcks, &ua.SubscriptionAcknowledgement{
+			SubscriptionID: res.SubscriptionID,
+			SequenceNumber: res.NotificationMessage.SequenceNumber,
+		})
+		return true
 	}
 
 	if res.NotificationMessage.SequenceNumber != sub.nextSeq {
@@ -782,6 +821,31 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 		SubscriptionID: res.SubscriptionID,
 		SequenceNumber: res.NotificationMessage.SequenceNumber,
 	})
+	return false
+}
+
+// seqAlreadyDelivered reports whether seq names a notification the client
+// has already delivered, given lastSeq, the highest sequence number it has
+// delivered for the subscription. A server assigns the numbers in order and
+// they wrap from 2^32-1 back to 1 (Part 4, 5.14.1.1), so compare them on
+// ring: a number at or behind lastSeq was delivered before.
+func seqAlreadyDelivered(lastSeq, seq uint32) bool {
+	return seq == lastSeq || seq-lastSeq > 0x80000000
+}
+
+// advanceSeq_NeedsSubMuxLock moves the subscription's sequence number
+// watermark to the number a Republish returned, but never backwards on
+// the ring. A Publish still in flight when the publish loop paused may
+// have delivered a higher number than the one the walk restores behind
+// it, and a watermark moved back to that lower number would let a later
+// re-send of the higher one pass seqAlreadyDelivered and be delivered
+// twice. The caller must hold the client's subMux, the lock the publish
+// loop writes lastSeq and nextSeq under.
+func (sub *Subscription) advanceSeq_NeedsSubMuxLock(seq uint32) {
+	if !seqAlreadyDelivered(sub.lastSeq, seq) {
+		sub.lastSeq = seq
+	}
+	sub.nextSeq = sub.lastSeq + 1
 }
 
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, ua.StatusCode, error) {
