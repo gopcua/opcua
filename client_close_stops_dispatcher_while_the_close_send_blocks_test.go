@@ -47,16 +47,14 @@ import (
 // traffic starts to go unread: it answers the HEL with the ACK, answers
 // the OpenSecureChannel with a security token - so Dial succeeds and
 // Close's send has an open channel to write to - and from then on it
-// never reads again. The row then clogs the pipe to that peer: a
-// fire-and-forget request several times larger than the kernel's two
-// buffers fills the peer's receive buffer, and raw writes with a short
-// deadline fill the client's send buffer until one of them blocks -
-// the blocked write is the proof the pipe is clogged, without which
-// the row would pass for the wrong reason, its Close send never
-// blocking at all. The client's send buffer is shrunk first so the
-// clog takes kilobytes rather than the socket defaults' hundreds of
-// kilobytes; the peer's receive buffer keeps its default, which the
-// kernel honours by closing the window once it is full of unread data.
+// never reads again. The row then clogs the pipe to that peer: raw
+// writes with a short deadline go out until one of them blocks, which
+// leaves the peer's receive buffer and the client's send buffer both
+// full - the blocked write is the proof the pipe is clogged, without
+// which the row would pass for the wrong reason, its Close send never
+// blocking at all. Both buffers are shrunk first, so the clog takes
+// kilobytes; the kernel may still round them up or auto-tune them, which
+// costs the fill more writes but cannot make it pass without blocking.
 // Nothing drains either buffer from then on, so Close's
 // CloseSecureChannel chunk, a hundred-odd bytes, waits for its write
 // deadline against a full pipe.
@@ -84,21 +82,18 @@ const (
 	// couple of the peer's Error-frame intervals.
 	dispatcherStopsWithin = closeSendRequestTimeout / 4
 
-	// clogSendTimeout is the send timeout of the request the row clogs
-	// the peer's receive buffer with: short, so the clog is in place
-	// quickly, and the request's own write deadline is what ends the
-	// send.
-	clogSendTimeout = 250 * time.Millisecond
-
 	// clogFillTimeout is the write deadline of the raw writes that
 	// fill the client's send buffer, and of each write's wait before
 	// the row gives up on the clog as broken.
 	clogFillTimeout = 500 * time.Millisecond
 
-	// clogFillDeadline bounds the whole fill: a few writes once the
-	// receive buffer is full, and the row declines if the pipe never
-	// clogs within it.
-	clogFillDeadline = 3 * time.Second
+	// clogFillDeadline bounds the whole fill. It is generous because
+	// the kernel may grow the buffers well past what the row asks for:
+	// filling a few megabytes still takes a fraction of it.
+	clogFillDeadline = 10 * time.Second
+
+	// clogWriteSize is the size of each raw fill write.
+	clogWriteSize = 16 * 1024
 
 	// errFrameInterval is how often the peer repeats its Error frame
 	// once it has gone deaf: each frame brings the dispatcher back to
@@ -132,20 +127,10 @@ func TestCloseStopsDispatcherWhileTheCloseSendBlocks(t *testing.T) {
 	require.NoError(t, c.conn().SetWriteBuffer(2048),
 		"the client's send buffer could not be shrunk")
 
-	// Fill the peer's receive buffer: one fire-and-forget request,
-	// several times larger than the two buffers, sent with a short
-	// deadline that the peer's unread backlog runs out. What it managed
-	// to write stays unread on the peer's side.
-	sc := c.SecureChannel()
-	require.NotNil(t, sc, "the open channel must be reachable")
-	err = sc.SendRequestWithTimeout(ctx, unreadByThePeer(), nil, clogSendTimeout, nil)
-	require.Error(t, err,
-		"a send larger than the peer's unread buffers must run out its write deadline")
-
-	// Fill the client's send buffer too, and prove the clog: writes
-	// keep going until one blocks, and the blocked one leaves both
-	// buffers full - the receive window the peer closed when its
-	// buffer filled, and the send buffer the row just filled. A pipe
+	// Fill the pipe and prove the clog: writes keep going until one
+	// blocks, and the blocked one leaves both buffers full - the
+	// receive window the peer closed when its buffer filled, and the
+	// client's send buffer behind it. A pipe
 	// that never clogged would let Close's send through at once, and
 	// the row would pass without its stimulus.
 	fillDeadline := time.Now().Add(clogFillDeadline)
@@ -153,7 +138,7 @@ func TestCloseStopsDispatcherWhileTheCloseSendBlocks(t *testing.T) {
 		require.True(t, time.Now().Before(fillDeadline),
 			"writes against the peer never blocked: the pipe did not clog")
 		c.conn().SetWriteDeadline(time.Now().Add(clogFillTimeout))
-		_, err = c.conn().Write(make([]byte, 512))
+		_, err = c.conn().Write(make([]byte, clogWriteSize))
 		if err != nil {
 			require.True(t, errors.Is(err, os.ErrDeadlineExceeded),
 				"a fill write must fail at its write deadline, not for another reason: %v", err)
@@ -246,6 +231,8 @@ func deafPeer(t *testing.T) string {
 				return // the listener closed: the test is done
 			}
 			tcp := conn.(*net.TCPConn)
+			// A small receive buffer keeps the clog to kilobytes.
+			_ = tcp.SetReadBuffer(4096)
 			mu.Lock()
 			conns = append(conns, tcp)
 			mu.Unlock()
@@ -351,28 +338,4 @@ func openSecureChannelResponse(req *ua.OpenSecureChannelRequest, reqID uint32) (
 		Service: resp,
 	}
 	return m.Encode()
-}
-
-// unreadByThePeer builds the request the row fills the peer's receive
-// buffer with: a Read of thousands of nodes, several times more bytes
-// than the two kernel buffers hold. It carries no response handler -
-// the row wants bytes on the wire that nobody reads, not a request the
-// peer must answer.
-func unreadByThePeer() *ua.ReadRequest {
-	nodes := make([]*ua.ReadValueID, 16000)
-	for i := range nodes {
-		nodes[i] = &ua.ReadValueID{
-			NodeID:       ua.NewTwoByteNodeID(1),
-			AttributeID:  ua.AttributeIDValue,
-			DataEncoding: &ua.QualifiedName{},
-		}
-	}
-	return &ua.ReadRequest{
-		RequestHeader: &ua.RequestHeader{
-			AuthenticationToken: ua.NewTwoByteNodeID(0),
-			Timestamp:           time.Now(),
-			RequestHandle:       1,
-		},
-		NodesToRead: nodes,
-	}
 }
