@@ -467,6 +467,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			}
 
 			if err != nil {
+				s.answerFailedOpen(err)
 				return &MessageBody{Err: err}
 			}
 
@@ -570,6 +571,12 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			if uint32(len(b)) > s.maxMessageSize() {
 				msg.Err = errors.Errorf("message too large: %d > %d", uint32(len(b)), s.maxMessageSize())
+				// An OPN the channel never opened is refused here as
+				// anywhere: answer it (see answerFailedOpen), or the peer
+				// waits on a connection the server has abandoned.
+				if hdr.MessageType == MessageTypeOpenSecureChannel {
+					s.answerFailedOpen(msg.Err)
+				}
 				return msg
 			}
 
@@ -586,6 +593,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			_, body, err := ua.DecodeService(b)
 			if err != nil {
 				msg.Err = err
+				// An OPN whose chunk was valid but whose body is not
+				// decodable is a refusal like readChunk's own failures:
+				// answer it (see answerFailedOpen, which stays silent for
+				// a channel that already opened), or the peer waits on a
+				// connection the server has abandoned.
+				if hdr.MessageType == MessageTypeOpenSecureChannel {
+					s.answerFailedOpen(err)
+				}
 				return msg
 			}
 
@@ -593,9 +608,9 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			// todo(fs): not sure this is correct
 			if req, ok := msg.Request().(*ua.OpenSecureChannelRequest); ok {
-				err := s.handleOpenSecureChannelRequest(reqID, req)
-				if err != nil {
+				if err := s.handleOpenSecureChannelRequest(reqID, req); err != nil {
 					debug.Printf("uasc %d/%d: handling %T failed: %v", s.c.ID(), reqID, req, err)
+					s.answerFailedOpen(err)
 					return &MessageBody{Err: err}
 				}
 				return &MessageBody{}
@@ -1050,10 +1065,45 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 	return
 }
 
+// answerFailedOpen answers a server channel's failed OpenSecureChannel
+// the only way the transport offers a channel that never opened: the
+// UACP Error message, then the connection's close (OPC 10000-6
+// §7.1.2.5), so the client sees the refusal instead of waiting on a
+// connection the server has abandoned. It does nothing for a client
+// channel, and for a server channel that already holds an active
+// instance - a failed renewal OPN keeps the behaviour it always had.
+// A peer's own Error message, which readChunk passes through, is not
+// answered with a second Error message (§7.1.2.5); the connection
+// closes alone. err keeps flowing to the caller either way.
+func (s *SecureChannel) answerFailedOpen(err error) {
+	if s.kind != server || s.hasActiveInstance() {
+		return
+	}
+	var peerErr *uacp.Error
+	if errors.As(err, &peerErr) {
+		s.c.Close()
+		return
+	}
+	code := ua.StatusBadTCPInternalError
+	var status ua.StatusCode
+	if errors.As(err, &status) {
+		code = status
+	}
+	s.c.SendError(code)
+	s.c.Close()
+}
+
+// hasActiveInstance reports whether the channel has completed an
+// OpenSecureChannel and holds the instance it opened.
+func (s *SecureChannel) hasActiveInstance() bool {
+	s.instancesMu.Lock()
+	defer s.instancesMu.Unlock()
+	return s.activeInstance != nil
+}
+
+// handleOpenSecureChannelRequest answers an OpenSecureChannel request.
 func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Request) error {
 	debug.Printf("handleOpenSecureChannelRequest: Got OPN Request\n")
-
-	var err error
 
 	req, ok := svc.(*ua.OpenSecureChannelRequest)
 	if !ok {
@@ -1072,10 +1122,11 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return ua.StatusBadProtocolVersionUnsupported
 	}
 
-	// Part 6.7.4: The AuthenticationToken should be nil. ???
-	if req.RequestHeader.AuthenticationToken.IntID() != 0 {
-		return ua.StatusBadSecureChannelTokenUnknown
-	}
+	// OPC 10000-6 §6.7.4: "The AuthenticationToken in the
+	// RequestHeader shall be set to null." A client that reconnects
+	// while its session is live may send the session's token anyway,
+	// but the server does not use the token in this service, so it
+	// accepts any value rather than refuse the channel.
 
 	// The server revises the requested token lifetime into the range it
 	// serves (OPC 10000-4 §5.6.2.2): the token handed back lives as long as
@@ -1115,8 +1166,8 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		if err != nil {
 			return err
 		}
-		var ok bool
-		if remoteKey, ok = remoteCert.PublicKey.(*rsa.PublicKey); !ok {
+		var cok bool
+		if remoteKey, cok = remoteCert.PublicKey.(*rsa.PublicKey); !cok {
 			return ua.StatusBadCertificateInvalid
 		}
 	}
