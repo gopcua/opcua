@@ -259,6 +259,11 @@ type SecureChannel struct {
 	// lock.
 	securityTokenID uint32
 
+	// openingReqID is the RequestID of the OpenSecureChannel request whose
+	// response the channel is waiting for, so that readChunk can hand a
+	// refused response to the caller waiting in open() (see refuseOPNResponse).
+	openingReqID atomic.Uint32
+
 	// errorCh receive dispatcher errors
 	errch chan<- error
 
@@ -608,6 +613,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			// todo(fs): not sure this is correct
 			if req, ok := msg.Request().(*ua.OpenSecureChannelRequest); ok {
+				// Only a server handles an OpenSecureChannelRequest. A client
+				// that receives one drops it: it is a message it never asked
+				// for, and handling it would write into cfg, which on the
+				// client belongs to the caller and is reused for every dial.
+				if s.kind == client {
+					debug.Printf("uasc %d/%d: dropping %T", s.c.ID(), reqID, req)
+					return &MessageBody{}
+				}
 				if err := s.handleOpenSecureChannelRequest(reqID, req); err != nil {
 					debug.Printf("uasc %d/%d: handling %T failed: %v", s.c.ID(), reqID, req, err)
 					s.answerFailedOpen(err)
@@ -621,7 +634,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			// and the monitor's only when the status says the channel
 			// or the session is gone.
 			if resp := msg.Response(); resp != nil {
-				if status := resp.Header().ServiceResult; status != ua.StatusOK {
+				hdr := resp.Header()
+				if hdr == nil {
+					// a response without a ResponseHeader is malformed: there
+					// is no ServiceResult to check and no request it can answer.
+					msg.Err = errors.Errorf("sechan: %T carries no ResponseHeader: %w", resp, ua.StatusBadDecodingError)
+					return msg
+				}
+				if status := hdr.ServiceResult; status != ua.StatusOK {
 					msg.Err = status
 					msg.serviceFault = true
 					return msg
@@ -717,32 +737,59 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 			return nil, errors.Errorf("sechan: invalid state. openingInstance is nil.")
 		}
 
-		s.cfg.SecurityPolicyURI = m.SecurityPolicyURI
-		if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
-			s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
-			// Re-derive the receiver thumbprint from the peer certificate
-			// learned in the inbound OPN. No-op for the client path, where
-			// Thumbprint is already set from the endpoint's ServerCertificate
-			// at session open.
-			if len(s.cfg.RemoteCertificate) > 0 {
-				s.cfg.Thumbprint = uapolicy.Thumbprint(s.cfg.RemoteCertificate)
+		if s.kind == client {
+			// OPC 10000-6 §6.7.4: "The Client shall close the SecureChannel
+			// if the Certificate used to sign the response is not the same as
+			// the Certificate used to encrypt the request." A response that
+			// declares another SecurityPolicyURI — None included — is not
+			// signed with that certificate either, and one that declares
+			// another SenderCertificate is signed with a key the client never
+			// chose to trust. Refuse both before the response is decrypted or
+			// used, and never write into cfg: on the client it belongs to the
+			// caller, who passes the same config to every dial, so a response
+			// must not be able to change the security of later connections.
+			if m.SecurityPolicyURI != s.cfg.SecurityPolicyURI {
+				return nil, s.refuseOPNResponse(errors.Errorf(
+					"sechan: Bad_SecurityChecksFailed: OpenSecureChannel response declares security policy %q, want %q: %w",
+					m.SecurityPolicyURI, s.cfg.SecurityPolicyURI, ua.StatusBadSecurityChecksFailed,
+				))
 			}
-			debug.Printf("uasc %d: setting securityPolicy to %s", s.c.ID(), m.SecurityPolicyURI)
+			if s.cfg.SecurityPolicyURI != ua.SecurityPolicyURINone &&
+				!sameCertificate(m.AsymmetricSecurityHeader.SenderCertificate, s.cfg.RemoteCertificate) {
+				return nil, s.refuseOPNResponse(errors.Errorf(
+					"sechan: Bad_SecurityChecksFailed: OpenSecureChannel response not signed with the certificate the request was encrypted for: %w",
+					ua.StatusBadSecurityChecksFailed,
+				))
+			}
+		} else {
+			// The server learns the client's security policy and certificate
+			// from the OPN request, on a config that the server creates fresh
+			// per connection.
+			s.cfg.SecurityPolicyURI = m.SecurityPolicyURI
+			if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
+				s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
+				// Re-derive the receiver thumbprint from the peer certificate
+				// learned in the inbound OPN.
+				if len(s.cfg.RemoteCertificate) > 0 {
+					s.cfg.Thumbprint = uapolicy.Thumbprint(s.cfg.RemoteCertificate)
+				}
+				debug.Printf("uasc %d: setting securityPolicy to %s", s.c.ID(), m.SecurityPolicyURI)
 
-			remoteCert, err := uapolicy.ParseCertificate(s.cfg.RemoteCertificate)
-			if err != nil {
-				return nil, err
-			}
-			remoteKey, ok := remoteCert.PublicKey.(*rsa.PublicKey)
-			if !ok {
-				return nil, ua.StatusBadCertificateInvalid
-			}
-			algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, s.openingInstance.sc.cfg.LocalKey, remoteKey)
-			if err != nil {
-				return nil, err
-			}
+				remoteCert, err := uapolicy.ParseCertificate(s.cfg.RemoteCertificate)
+				if err != nil {
+					return nil, err
+				}
+				remoteKey, ok := remoteCert.PublicKey.(*rsa.PublicKey)
+				if !ok {
+					return nil, ua.StatusBadCertificateInvalid
+				}
+				algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, s.openingInstance.sc.cfg.LocalKey, remoteKey)
+				if err != nil {
+					return nil, err
+				}
 
-			s.openingInstance.algo = algo
+				s.openingInstance.algo = algo
+			}
 		}
 
 		decryptWith = s.openingInstance
@@ -773,6 +820,42 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	}
 
 	return m, nil
+}
+
+// sameCertificate reports whether two certificate fields carry the same leaf
+// certificate, the one that signs (uapolicy.ParseCertificate). A field may
+// carry a chain, leaf first, so a peer that sends its chain where the
+// endpoint listed only the leaf — or the reverse — still connects, while a
+// chain led by another certificate does not.
+func sameCertificate(a, b []byte) bool {
+	ac, err := uapolicy.ParseCertificate(a)
+	if err != nil {
+		return false
+	}
+	bc, err := uapolicy.ParseCertificate(b)
+	if err != nil {
+		return false
+	}
+	return ac.Equal(bc)
+}
+
+// refuseOPNResponse returns err for an OpenSecureChannel response the client
+// refuses and hands it to the handler waiting for that response. A readChunk
+// error carries no RequestID, so the dispatcher cannot route it to the
+// handler registered for the OpenSecureChannel request and the caller in
+// open() would wait for the request timeout instead of seeing the refusal.
+// Every other readChunk error still travels only to the monitor's error
+// channel (see dispatcher).
+func (s *SecureChannel) refuseOPNResponse(err error) error {
+	if ch, ok := s.popHandler(s.openingReqID.Load()); ok {
+		select {
+		case ch <- &MessageBody{Err: err}:
+		default:
+			// this should never happen since the chan is of size one
+			debug.Printf("uasc %d: unexpected state. channel write should always succeed.", s.c.ID())
+		}
+	}
+	return err
 }
 
 // verifyAndDecrypt verifies and optionally decrypts a message. if `instance` is given, then it will only use that
@@ -959,6 +1042,7 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 	}()
 
 	reqID := s.nextRequestID()
+	s.openingReqID.Store(reqID)
 
 	s.openingInstance.algo = algo
 	s.openingInstance.SetMaximumBodySize(int(s.c.SendBufSize()))
@@ -1009,6 +1093,12 @@ func clientNonce(cfg *Config, algo *uapolicy.EncryptionAlgorithm) ([]byte, error
 
 func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChannelResponse, requestType ua.SecurityTokenRequestType, localNonce []byte, instance *channelInstance) (err error) {
 	debug.Printf("sc.handleOpenSecureChannelResponse")
+
+	// The security token secures every later message, so a response that
+	// carries none is malformed: refuse it instead of reading the field.
+	if resp == nil || resp.SecurityToken == nil {
+		return errors.Errorf("sechan: OpenSecureChannelResponse carries no security token: %w", ua.StatusBadDecodingError)
+	}
 
 	// A RENEW is for the existing SecureChannel (OPC 10000-4 §5.6.2),
 	// so the response carries its own ChannelID.
