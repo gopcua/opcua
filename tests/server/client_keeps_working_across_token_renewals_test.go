@@ -28,9 +28,9 @@
 // several; ../securechannel's rows score the client's single-token
 // obligations against a scripted peer, where this row runs both real
 // halves, because the regression it exists to catch lives in the
-// meeting: gopcua's server answers each renewal with the same TokenId
-// (uasc/secure_channel.go:867, the response carries the token id
-// the channel was created with, and a renewal does not change it), and
+// meeting: the server this row was written against answered each
+// renewal with the same TokenId (since fixed: a renewal now mints its
+// own token and instance), and
 // whether the client's own expiry of the old token then takes the
 // renewed one with it is a question no scripted peer answers - the
 // answer is the real server's, and only a run against it can hear it.
@@ -49,7 +49,7 @@
 // The row runs in three arms that differ only in the security policy
 // and mode they speak: SecurityPolicy None, and Basic256Sha256 in mode
 // Sign and in mode SignAndEncrypt - the certificates for the two signed
-// arms are minted in memory, nothing on disk, by the row's own
+// arms are minted in memory, nothing on disk, by the harness's
 // mintArmCert, per the securitypolicy package's mintCert precedent.
 // See harness.go.
 //
@@ -83,13 +83,8 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
 	"fmt"
-	"math/big"
 	"testing"
 	"time"
 
@@ -358,33 +353,4 @@ func readOutcomeOf(err error, res *ua.ReadResponse) readOutcome {
 		status:  res.ResponseHeader.ServiceResult,
 		errText: fmt.Sprintf("the server answered with %s", res.ResponseHeader.ServiceResult),
 	}
-}
-
-// mintArmCert mints one self-signed RSA key and X.509 certificate in
-// memory, for the common name it is given; the signed arms mint the
-// server's and the client's pair with it, nothing on disk, and every
-// run mints its own. It is the same shape as the securitypolicy
-// package's mintCert, held here because no second row calls it. It
-// returns the key, the DER certificate, and "" - or, when the minting
-// failed, the reason the run cannot be scored: a minting failure comes
-// from the environment's random source, not from gopcua, so it is a
-// decline.
-func mintArmCert(commonName string) (key *rsa.PrivateKey, cert []byte, why string) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, nil, fmt.Sprintf("generate an RSA key: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: commonName},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature |
-			x509.KeyUsageKeyEncipherment | x509.KeyUsageDataEncipherment,
-	}
-	cert, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		return nil, nil, fmt.Sprintf("create the certificate: %v", err)
-	}
-	return key, cert, ""
 }
