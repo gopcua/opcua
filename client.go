@@ -194,6 +194,11 @@ type Client struct {
 	// publishFunc is c.publish; tests replace it to hold a publish open.
 	publishFunc func(ctx context.Context) error
 
+	// republishFunc is the secure-channel exchange the republish walk runs
+	// for each Republish request; tests replace it to answer without a
+	// server.
+	republishFunc func(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error)
+
 	// publishAt records when the publish loop last sent a PublishRequest
 	// and publishSawData whether its answer carried notification data.
 	// Only the publish loop's goroutine touches them, in publish() and
@@ -256,6 +261,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 	c.pauseSubscriptions(context.Background())
 	c.publishFunc = c.publish
+	c.republishFunc = c.republish
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)

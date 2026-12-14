@@ -116,6 +116,16 @@ outer:
 		}
 	}
 
+	// Close the connection before the channel: it unblocks a sender
+	// stuck in the connection write while holding the channel's send
+	// lock, which sc.Close() - whose CloseSecureChannel send needs the
+	// same lock - would otherwise wait on forever. With the stuck write
+	// failed and the lock released, sc.Close() marks the channel closed;
+	// the closed connection is what makes a later send fail instead of
+	// vanishing into the socket.
+	_ = conn.Close()
+	_ = sc.Close()
+
 	c.mu.Lock()
 	delete(c.s, secureChannelID)
 	c.mu.Unlock()

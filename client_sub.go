@@ -9,6 +9,7 @@ import (
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
+	"github.com/gopcua/opcua/internal/servicefault"
 	"github.com/gopcua/opcua/stats"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -174,21 +175,27 @@ func (c *Client) transferSubscriptions(ctx context.Context, ids []uint32) (*ua.T
 func (c *Client) republishSubscription(ctx context.Context, id uint32, availableSeq []uint32) error {
 	c.subMux.RLock()
 	sub := c.subs[id]
+	// the id is read under subMux because recreateSubscription's
+	// recreate_create writes it while holding the lock
+	subID := id
+	if sub != nil {
+		subID = sub.SubscriptionID
+	}
 	c.subMux.RUnlock()
 
 	if sub == nil {
 		return errors.Errorf("invalid subscription id %d", id)
 	}
 
-	debug.Printf("republishing subscription %d", sub.SubscriptionID)
+	debug.Printf("republishing subscription %d", subID)
 	if err := c.sendRepublishRequests(ctx, sub, availableSeq); err != nil {
 		switch {
 		case errors.Is(err, ua.StatusBadSessionIDInvalid):
 			return nil
 		case errors.Is(err, ua.StatusBadSubscriptionIDInvalid):
 			// todo(fs): do we need to forget the subscription id in this case?
-			debug.Printf("republish failed since subscription %d is invalid", sub.SubscriptionID)
-			return errors.Errorf("republish failed since subscription %d is invalid", sub.SubscriptionID)
+			debug.Printf("republish failed since subscription %d is invalid", subID)
+			return errors.Errorf("republish failed since subscription %d is invalid", subID)
 		default:
 			return err
 		}
@@ -199,42 +206,39 @@ func (c *Client) republishSubscription(ctx context.Context, id uint32, available
 // sendRepublishRequests sends republish requests for the given subscription
 // until it gets a BadMessageNotAvailable which implies that there are no
 // more messages to restore.
+//
+// sub.SubscriptionID, sub.lastSeq and sub.nextSeq are written by
+// recreateSubscription's recreate_create and by the publish loop's
+// handleNotification_NeedsSubMuxLock, both under subMux, so every read and
+// write here takes subMux too. The lock is never held across a request or a
+// notification: both can wait on the network or on the channel the
+// application reads.
 func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, availableSeq []uint32) error {
 	// todo(fs): check if sub.nextSeq is in the available sequence numbers
 	// todo(fs): if not then we need to decide whether we fail b/c of data loss
 	// todo(fs): or whether we log it and continue.
-	if len(availableSeq) > 0 && !slices.Contains(availableSeq, sub.nextSeq) {
-		log.Printf("sub %d: next sequence number %d not in retransmission buffer %v", sub.SubscriptionID, sub.nextSeq, availableSeq)
+	c.subMux.RLock()
+	subID, nextSeq := sub.SubscriptionID, sub.nextSeq
+	c.subMux.RUnlock()
+	if len(availableSeq) > 0 && !slices.Contains(availableSeq, nextSeq) {
+		log.Printf("sub %d: next sequence number %d not in retransmission buffer %v", subID, nextSeq, availableSeq)
 	}
 
 	for {
+		c.subMux.RLock()
 		req := &ua.RepublishRequest{
 			SubscriptionID:           sub.SubscriptionID,
 			RetransmitSequenceNumber: sub.nextSeq,
 		}
+		c.subMux.RUnlock()
 
 		debug.Printf("Republishing subscription %d and sequence number %d",
 			req.SubscriptionID,
 			req.RetransmitSequenceNumber,
 		)
 
-		s := c.Session()
-		if s == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadSessionClosed
-		}
-
-		sc := c.SecureChannel()
-		if sc == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadNotConnected
-		}
-
 		debug.Printf("RepublishRequest: req=%s", debug.ToJSON(req))
-		var res *ua.RepublishResponse
-		err := sc.SendRequest(ctx, req, c.Session().resp.AuthenticationToken, func(v ua.Response) error {
-			return safeAssign(v, &res)
-		})
+		res, err := c.republishFunc(ctx, req)
 		debug.Printf("RepublishResponse: res=%s err=%v", debug.ToJSON(res), err)
 
 		switch {
@@ -260,13 +264,29 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 			// Process the republished notification and advance sequence number
 			if res.NotificationMessage != nil {
-				c.notifySubscription(ctx, sub, res.NotificationMessage)
-				sub.lastSeq = res.NotificationMessage.SequenceNumber
-				sub.nextSeq = sub.lastSeq + 1
-				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, sub.SubscriptionID)
+				// A Publish still in flight when the publish loop paused
+				// may have delivered this number already, or a number
+				// past the ones this walk restores. Hold the lock the
+				// publish loop writes these fields under to discard a
+				// repeat and to move the watermark forward only: moved
+				// backwards, it would let a later re-send of that higher
+				// number pass the already-delivered check and be
+				// delivered twice. The lock is not held across the
+				// delivery below: the channel the application reads can
+				// wait.
+				c.subMux.Lock()
+				dup := seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber)
+				sub.advanceSeq_NeedsSubMuxLock(res.NotificationMessage.SequenceNumber)
+				nextSeq = sub.nextSeq
+				c.subMux.Unlock()
 
-				if len(availableSeq) > 0 && !slices.Contains(availableSeq, sub.nextSeq) {
-					debug.Printf("Republishing subscription %d complete - no more sequences in buffer", sub.SubscriptionID)
+				if !dup {
+					c.notifySubscription(ctx, sub, res.NotificationMessage)
+				}
+				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
+
+				if len(availableSeq) > 0 && !slices.Contains(availableSeq, nextSeq) {
+					debug.Printf("Republishing subscription %d complete - no more sequences in buffer", req.SubscriptionID)
 					return nil
 				}
 			}
@@ -274,6 +294,29 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 
 		time.Sleep(time.Second)
 	}
+}
+
+// republish sends req on the client's secure channel and returns its
+// answer. It is the default republishFunc; tests replace that to answer
+// without a server.
+func (c *Client) republish(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error) {
+	s := c.Session()
+	if s == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadSessionClosed
+	}
+
+	sc := c.SecureChannel()
+	if sc == nil {
+		debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
+		return nil, ua.StatusBadNotConnected
+	}
+
+	var res *ua.RepublishResponse
+	err := sc.SendRequest(ctx, req, s.resp.AuthenticationToken, func(v ua.Response) error {
+		return safeAssign(v, &res)
+	})
+	return res, err
 }
 
 // registerSubscription_NeedsSubMuxLock registers a subscription while subMux is held.
@@ -287,6 +330,7 @@ func (c *Client) registerSubscription_NeedsSubMuxLock(sub *Subscription) error {
 	}
 
 	c.subs[sub.SubscriptionID] = sub
+	c.updatePublishTimeout_NeedsSubMuxLock()
 	return nil
 }
 
@@ -348,9 +392,17 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 	// todo(fs): of the message ids we have ack'ed.
 	// todo(fs): see discussion in https://github.com/gopcua/opcua/issues/337
 
+	// the id is read under subMux because recreateSubscription's
+	// recreate_create writes it while holding the lock, and the publish loop
+	// reaches this function after releasing it. The lock covers the read
+	// alone: sub.notify below sends on a channel the application reads.
+	c.subMux.RLock()
+	subID := sub.SubscriptionID
+	c.subMux.RUnlock()
+
 	if notif == nil {
 		sub.notify(ctx, &PublishNotificationData{
-			SubscriptionID: sub.SubscriptionID,
+			SubscriptionID: subID,
 			Error:          errors.Errorf("empty NotificationMessage"),
 		})
 		return
@@ -361,7 +413,7 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 		// Part 4, 7.20 NotificationData parameters
 		if data == nil || data.Value == nil {
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Error:          errors.Errorf("missing NotificationData parameter"),
 			})
 			continue
@@ -375,14 +427,14 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 			*ua.EventNotificationList,
 			*ua.StatusChangeNotification:
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Value:          data.Value,
 			})
 
 		// Error
 		default:
 			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
+				SubscriptionID: subID,
 				Error:          errors.Errorf("unknown NotificationData parameter: %T", data.Value),
 			})
 		}
@@ -583,7 +635,7 @@ func (c *Client) publish(ctx context.Context) error {
 
 	// send the next publish request
 	// note that res contains data even if an error was returned
-	res, err := c.sendPublishRequest(ctx)
+	res, fault, err := c.sendPublishRequest(ctx)
 	stats.RecordError(err)
 	switch {
 	case err == io.EOF:
@@ -627,6 +679,34 @@ func (c *Client) publish(ctx context.Context) error {
 		dlog.Printf("error: no subscriptions but the publishing loop is still running: %s", err)
 		return err
 
+	case fault != ua.StatusOK && !servicefault.ChannelLost(fault):
+		// The fault is the server's answer to this Publish alone
+		// (OPC 10000-4 §5.3): the statuses that take the channel or the
+		// session away are handled above or park below, and every other
+		// one - Bad_TooManyOperations, Bad_ServiceUnsupported and their
+		// like - leaves both usable, so slow down and keep publishing
+		// rather than parking the loop, which nothing but a later
+		// Subscribe or reconnect would resume.
+		// res is set only when the server answered with a PublishResponse
+		// body carrying a Bad ServiceResult; a real ServiceFault body
+		// never assigns into it.
+		if res != nil {
+			if res.SubscriptionID == 0 {
+				c.notifyAllSubscriptionsOfError(ctx, err)
+			} else {
+				c.notifySubscriptionOfError(ctx, res.SubscriptionID, err)
+			}
+		}
+		// The one-second pause is a flat retry on purpose, matching
+		// the Bad_TooManyPublishRequests arm above, so a server that
+		// faults every Publish gets one Publish a second.
+		dlog.Printf("error: continuing publish loop: %s", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+
 	case err != nil && res != nil:
 		// irrecoverable error
 		// todo(fs): do we need to stop and forget the subscription?
@@ -660,8 +740,12 @@ func (c *Client) publish(ctx context.Context) error {
 		c.publishSawData = len(res.NotificationMessage.NotificationData) > 0
 
 		// handle the publish response for a specific subscription
-		c.handleNotification_NeedsSubMuxLock(sub, res)
+		dup := c.handleNotification_NeedsSubMuxLock(sub, res)
 		c.subMux.Unlock()
+
+		if dup {
+			return nil
+		}
 
 		c.notifySubscription(ctx, sub, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
@@ -703,14 +787,28 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 	dlog.Printf("notAcked=%v", notAcked)
 }
 
-func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) {
+func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) (alreadyDelivered bool) {
 	dlog := debug.NewPrefixLogger("publish: sub %d: ", res.SubscriptionID)
 
 	// keep-alive message
 	if len(res.NotificationMessage.NotificationData) == 0 {
 		// todo(fs): do we care about the next sequence number?
 		sub.nextSeq = res.NotificationMessage.SequenceNumber
-		return
+		return false
+	}
+
+	// The server re-sends a notification whose acknowledgement never took
+	// effect, e.g. because the connection dropped while it was in flight
+	// (Part 4, 5.14.1.1). Acknowledge the repeat, so the server can drop it
+	// from its retransmission queue, but do not deliver it twice.
+	if seqAlreadyDelivered(sub.lastSeq, res.NotificationMessage.SequenceNumber) {
+		dlog.Printf("error: notif %d was already delivered, last notif was %d. Acknowledging and discarding it",
+			res.NotificationMessage.SequenceNumber, sub.lastSeq)
+		c.pendingAcks = append(c.pendingAcks, &ua.SubscriptionAcknowledgement{
+			SubscriptionID: res.SubscriptionID,
+			SequenceNumber: res.NotificationMessage.SequenceNumber,
+		})
+		return true
 	}
 
 	if res.NotificationMessage.SequenceNumber != sub.nextSeq {
@@ -723,9 +821,34 @@ func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.P
 		SubscriptionID: res.SubscriptionID,
 		SequenceNumber: res.NotificationMessage.SequenceNumber,
 	})
+	return false
 }
 
-func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {
+// seqAlreadyDelivered reports whether seq names a notification the client
+// has already delivered, given lastSeq, the highest sequence number it has
+// delivered for the subscription. A server assigns the numbers in order and
+// they wrap from 2^32-1 back to 1 (Part 4, 5.14.1.1), so compare them on
+// ring: a number at or behind lastSeq was delivered before.
+func seqAlreadyDelivered(lastSeq, seq uint32) bool {
+	return seq == lastSeq || seq-lastSeq > 0x80000000
+}
+
+// advanceSeq_NeedsSubMuxLock moves the subscription's sequence number
+// watermark to the number a Republish returned, but never backwards on
+// the ring. A Publish still in flight when the publish loop paused may
+// have delivered a higher number than the one the walk restores behind
+// it, and a watermark moved back to that lower number would let a later
+// re-send of the higher one pass seqAlreadyDelivered and be delivered
+// twice. The caller must hold the client's subMux, the lock the publish
+// loop writes lastSeq and nextSeq under.
+func (sub *Subscription) advanceSeq_NeedsSubMuxLock(seq uint32) {
+	if !seqAlreadyDelivered(sub.lastSeq, seq) {
+		sub.lastSeq = seq
+	}
+	sub.nextSeq = sub.lastSeq + 1
+}
+
+func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, ua.StatusCode, error) {
 	dlog := debug.NewPrefixLogger("publish: ")
 
 	c.subMux.RLock()
@@ -739,10 +862,21 @@ func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, e
 
 	dlog.Printf("PublishRequest: %s", debug.ToJSON(req))
 	var res *ua.PublishResponse
+	// fault is the ServiceResult the answer carried when the server
+	// faulted this Publish, and StatusOK when it answered with anything
+	// else or with nothing at all. The secure channel hands the response
+	// to this handler and the status to the caller, so this is the one
+	// place both are visible.
+	var fault ua.StatusCode
 	err := c.sendWithTimeout(ctx, req, c.publishTimeout(), func(v ua.Response) error {
+		if v != nil {
+			if h := v.Header(); h != nil && h.ServiceResult != ua.StatusOK {
+				fault = h.ServiceResult
+			}
+		}
 		return safeAssign(v, &res)
 	})
 	stats.RecordError(err)
 	dlog.Printf("PublishResponse: %s", debug.ToJSON(res))
-	return res, err
+	return res, fault, err
 }
