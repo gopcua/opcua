@@ -121,7 +121,12 @@ type deliveryRecord struct {
 type recorder struct {
 	mu       sync.Mutex
 	requests []requestRecord
-	accepts  []time.Time // when each connection was accepted, refused ones included
+	// last is the newest time stamp handed out; see stamp.
+	last time.Time
+	// now is the clock stamp reads; nil is time.Now. Only the harness's
+	// own test sets it.
+	now     func() time.Time
+	accepts []time.Time // when each connection was accepted, refused ones included
 
 	// publishes is how many Publish requests have been recorded so far, so
 	// a scenario watching a run that has not ended can ask for one number
@@ -227,7 +232,8 @@ type recorder struct {
 	// rather than missing items.
 	anyMonitored bool
 	// seqAtRecreate is lastSeq at the moment the first CreateSubscription
-	// after the drop arrived; zero while none has. Everything above it was
+	// after the drop arrived on a connection other than the dropped one; zero
+	// while none has. Everything above it was
 	// created for the replacement subscription, so it is the line between data
 	// the client was still being given on the old one and data it earned by
 	// recreating.
@@ -254,7 +260,7 @@ type recorder struct {
 // recordDelivery is the application callback's one mutation.
 func (o *recorder) recordDelivery(seq uint32) {
 	o.mu.Lock()
-	o.deliveries = append(o.deliveries, deliveryRecord{Seq: seq, At: time.Now()})
+	o.deliveries = append(o.deliveries, deliveryRecord{Seq: seq, At: o.stamp()})
 	o.mu.Unlock()
 }
 
@@ -379,9 +385,26 @@ func (o *recorder) recordActivationFault(req ua.Request, resp ua.Response) {
 	o.mu.Unlock()
 }
 
+// stamp returns the time of an event recorded now, later than every stamp
+// before it. The caller holds o.mu. On Windows the clock can return the same
+// time for two events a millisecond apart, and a delivery or accept stamped
+// with the drop's time would not count as after the drop.
+func (o *recorder) stamp() time.Time {
+	now := time.Now
+	if o.now != nil {
+		now = o.now
+	}
+	t := now()
+	if !t.After(o.last) {
+		t = o.last.Add(time.Nanosecond)
+	}
+	o.last = t
+	return t
+}
+
 func (o *recorder) recordConn() {
 	o.mu.Lock()
-	o.accepts = append(o.accepts, time.Now())
+	o.accepts = append(o.accepts, o.stamp())
 	o.mu.Unlock()
 }
 
@@ -396,7 +419,7 @@ func (o *recorder) isDropStarted() bool {
 func (o *recorder) recordDropStarted() {
 	o.mu.Lock()
 	o.dropStarted = true
-	o.dropAt = time.Now()
+	o.dropAt = o.stamp()
 	o.mu.Unlock()
 }
 
@@ -405,9 +428,9 @@ func (o *recorder) recordDropStarted() {
 // the server had created when the loss was made. The counter is frozen before
 // the further lost notifications are created, so they are not counted as
 // notifications the stream lost. It also freezes the length of the request
-// log, so requestTimelineAtDrop names the requests that arrived before the
-// loss and none that a redial recorded after it. Unlike dropAt, both describe
-// the loss, which the close completes.
+// log, so requestTimelineAtDrop names the requests recorded before the drop
+// was marked applied; a quick redial can already have added some. Unlike
+// dropAt, both describe the loss, which the close completes.
 func (o *recorder) recordDropApplied(furtherLost int) {
 	o.mu.Lock()
 	o.dropApplied = true
@@ -563,14 +586,18 @@ func (o *recorder) answerAcks(n int) []ua.StatusCode {
 // a reader that could find the third without the second -- or the second
 // without the third -- would have two answers to "did the client replace the
 // subscription" and no reason for them to agree.
-func (o *recorder) recordNewSubscription() {
+func (o *recorder) recordNewSubscription(connID int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.anyMonitored = false
 	// recreateAfter is the flag rather than seqAtRecreate, because
 	// seqAtRecreate is a sequence number and nothing here forbids it being
-	// zero, while a recorded request count cannot be.
-	if o.dropApplied && o.recreateAfter == 0 {
+	// zero, while a recorded request count cannot be. dropStarted rather than
+	// dropApplied, because a client can redial and recreate before the drop
+	// watcher gets to mark the drop applied; and not on the dropped
+	// connection, which can still hand over a request it read before the
+	// reset.
+	if o.dropStarted && connID != o.heldConn && o.recreateAfter == 0 {
 		o.seqAtRecreate = o.lastSeq
 		o.recreateAfter = len(o.requests)
 	}
@@ -841,8 +868,9 @@ type runRecord struct {
 	// answer.
 	ResentSeq uint32
 	// SeqAtRecreate is the highest sequence number the server had created when
-	// the client's first CreateSubscription after the drop arrived, and zero
-	// when no such request arrived. A notification above it was created for
+	// the client's first CreateSubscription after the drop arrived on a
+	// connection other than the dropped one, and zero when no such request
+	// arrived. A notification above it was created for
 	// the subscription the client put in place of the old one, and the server
 	// creates none at all until something is monitored on that subscription,
 	// so a delivery above it is the client receiving data again on a
@@ -1348,7 +1376,7 @@ func (s *server) answer(connID int, req ua.Request) ua.Response {
 		}
 
 	case *ua.CreateSubscriptionRequest:
-		s.rec.recordNewSubscription()
+		s.rec.recordNewSubscription(connID)
 		return &ua.CreateSubscriptionResponse{
 			ResponseHeader:            newResponseHeader(h, ua.StatusOK),
 			SubscriptionID:            SubID,
@@ -1811,6 +1839,64 @@ type runOptions struct {
 	ResendsUnackedSeq bool
 }
 
+// streamWithHeldPublish subscribes c to the monitored node, records every
+// delivered notification in srv's recorder, and waits until the stream is
+// live and the server is holding a Publish for a drop to land on. It
+// returns "" or the reason the stream could not be brought to that point.
+// runScenario and the Close row both call it.
+func streamWithHeldPublish(ctx context.Context, c *opcua.Client, srv *server) string {
+	notifs := make(chan *opcua.PublishNotificationData, 32)
+	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, notifs)
+	if err != nil {
+		return fmt.Sprintf("subscribing: %v", err)
+	}
+	go func() {
+		for n := range notifs {
+			dcn, ok := n.Value.(*ua.DataChangeNotification)
+			if !ok || len(dcn.MonitoredItems) == 0 {
+				continue
+			}
+			if seq, ok := dcn.MonitoredItems[0].Value.Value.Value().(int32); ok {
+				srv.rec.recordDelivery(uint32(seq))
+			}
+		}
+	}()
+
+	item := opcua.NewMonitoredItemCreateRequestWithDefaults(monitoredNode, ua.AttributeIDValue, 1)
+	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, item); err != nil {
+		return fmt.Sprintf("monitoring the item: %v", err)
+	}
+
+	// Wait until the stream is live: the application's callback has received
+	// a notification.
+	deadline := time.After(10 * time.Second)
+	for {
+		if srv.rec.deliveryCount() > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			return "no notification reached the application before the drop command"
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	// Wait until the server is holding a Publish, so that its notification
+	// cannot reach the client before the drop.
+	heldDeadline := time.After(10 * time.Second)
+	for {
+		if srv.rec.heldPublishSeq() != 0 {
+			break
+		}
+		select {
+		case <-heldDeadline:
+			return "the client never left a publish outstanding for the server to hold; the loss could not be constructed"
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
 // runScenario drives one reconnect scenario against the scripted server and
 // returns the runRecord the test reads. It never aborts: a stage it could not
 // reach is recorded in HarnessErr.
@@ -1890,58 +1976,9 @@ func runScenario(opts runOptions) runRecord {
 		closeCancel()
 	}()
 
-	notifs := make(chan *opcua.PublishNotificationData, 32)
-	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, notifs)
-	if err != nil {
-		out.HarnessErr = fmt.Sprintf("subscribing: %v", err)
+	if why := streamWithHeldPublish(ctx, c, srv); why != "" {
+		out.HarnessErr = why
 		return out
-	}
-	go func() {
-		for n := range notifs {
-			dcn, ok := n.Value.(*ua.DataChangeNotification)
-			if !ok || len(dcn.MonitoredItems) == 0 {
-				continue
-			}
-			if seq, ok := dcn.MonitoredItems[0].Value.Value.Value().(int32); ok {
-				srv.rec.recordDelivery(uint32(seq))
-			}
-		}
-	}()
-
-	item := opcua.NewMonitoredItemCreateRequestWithDefaults(monitoredNode, ua.AttributeIDValue, 1)
-	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, item); err != nil {
-		out.HarnessErr = fmt.Sprintf("monitoring the item: %v", err)
-		return out
-	}
-
-	// Wait until the stream is live: the application's callback has received
-	// a notification.
-	deadline := time.After(10 * time.Second)
-	for {
-		if srv.rec.deliveryCount() > 0 {
-			break
-		}
-		select {
-		case <-deadline:
-			out.HarnessErr = "no notification reached the application before the drop command"
-			return out
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-
-	// Wait until the server is holding a Publish, so that its notification
-	// cannot reach the client before the drop.
-	heldDeadline := time.After(10 * time.Second)
-	for {
-		if srv.rec.heldPublishSeq() != 0 {
-			break
-		}
-		select {
-		case <-heldDeadline:
-			out.HarnessErr = "the client never left a publish outstanding for the server to hold; the loss could not be constructed"
-			return out
-		case <-time.After(10 * time.Millisecond):
-		}
 	}
 
 	srv.drop()

@@ -33,17 +33,38 @@ type channelBroker struct {
 	// get funneled into for handling
 	msgChan chan *uasc.MessageBody
 	logger  Logger
+
+	// offeredSecurityPolicies maps each security policy the server offers
+	// to the message security modes it is offered with; the pairs a client
+	// may open a secure channel with. nil accepts every pair.
+	offeredSecurityPolicies map[string][]ua.MessageSecurityMode
 }
 
-func newChannelBroker(logger Logger) *channelBroker {
+// offeredSecurityPoliciesOf collects the (SecurityPolicyURI, MessageSecurityMode)
+// pairs the server offers on its endpoints, keyed by policy. A server with no
+// security enabled offers no pair and gets nil, which leaves its channels
+// accepting every pair as before.
+func offeredSecurityPoliciesOf(secs []security) map[string][]ua.MessageSecurityMode {
+	if len(secs) == 0 {
+		return nil
+	}
+	m := make(map[string][]ua.MessageSecurityMode, len(secs))
+	for _, sec := range secs {
+		m[sec.secPolicy] = append(m[sec.secPolicy], sec.secMode)
+	}
+	return m
+}
+
+func newChannelBroker(logger Logger, offeredSecurityPolicies map[string][]ua.MessageSecurityMode) *channelBroker {
 	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
 	return &channelBroker{
-		endpoints:       make(map[string]*ua.EndpointDescription),
-		s:               make(map[uint32]*uasc.SecureChannel),
-		msgChan:         make(chan *uasc.MessageBody),
-		secureChannelID: uint32(rng.Int31()),
-		secureTokenID:   uint32(rng.Int31()),
-		logger:          logger,
+		endpoints:               make(map[string]*ua.EndpointDescription),
+		s:                       make(map[uint32]*uasc.SecureChannel),
+		msgChan:                 make(chan *uasc.MessageBody),
+		secureChannelID:         uint32(rng.Int31()),
+		secureTokenID:           uint32(rng.Int31()),
+		logger:                  logger,
+		offeredSecurityPolicies: offeredSecurityPolicies,
 	}
 }
 
@@ -55,6 +76,7 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	cfg := defaultChannelConfig()
 	cfg.Certificate = localCert
 	cfg.LocalKey = localKey
+	cfg.OfferedSecurityPolicies = c.offeredSecurityPolicies
 
 	c.mu.Lock()
 	c.secureChannelID++
