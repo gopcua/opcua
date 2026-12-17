@@ -217,6 +217,11 @@ type peerScript struct {
 	// per chunk.
 	msgSeqs []uint32
 
+	// sawMSG, when set, is handed every MSG frame the client sends,
+	// before the codec decodes it, so a row can read the client's own
+	// chunk header bytes.
+	sawMSG func(frame []byte)
+
 	// codec is the security policy the peer speaks; nil means
 	// SecurityPolicy None.
 	codec chunkCodec
@@ -441,6 +446,9 @@ func (p *scriptedPeer) serveConn(connID int, c net.Conn) {
 			}
 
 		case uasc.MessageTypeMessage:
+			if p.script.sawMSG != nil {
+				p.script.sawMSG(frame)
+			}
 			req, reqID, err := codec.decodeRequest(frame)
 			if err != nil {
 				p.noteClientBytes(fmt.Errorf("decode a MSG chunk: %w", err))

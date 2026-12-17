@@ -9,14 +9,17 @@ channel's lifecycle and the verification of the chunks it carries, and
 gopcua's `uasc` package is that channel in code. The rows score four
 behaviours a client sees from the wire: a security token's life measured
 on the client's clock, the channel's survival of a ServiceFault, the
-rejection of a chunk secured with an expired token, and the verification
-of the sequence numbers the channel receives.
+rejection of a chunk secured with an expired token, the verification
+of the sequence numbers the channel receives, and the sequence numbers
+the client writes after a request that never reached the wire.
 
 What the package does not score: the HEL/ACK exchange that precedes the
 OPN is `../transport`'s, the algorithms inside the OPN are
-`../securitypolicy`'s, and the sender direction of OPC 10000-6
-§6.7.2.4 - the client's own chunks incrementing by exactly one - is
-spec-clean on every tree measured, so it is not a row. The
+`../securitypolicy`'s. The sender direction of OPC 10000-6 §6.7.2.4 -
+the client's own chunks incrementing by exactly one - is scored only
+across a request that failed before its first byte was written
+(`never_written_request_consumes_no_sequence_number_test.go`); on
+exchanges that succeed it was spec-clean on every tree measured. The
 expired-token row scores only its Basic256Sha256/Sign arm: under
 SecurityPolicy None the receive path never compares the TokenId on the
 wire, so an old-token chunk is indistinguishable from a well-secured one
