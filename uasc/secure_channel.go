@@ -185,6 +185,10 @@ type SecureChannel struct {
 	// time returns the current time. When not set it defaults to time.Now().
 	time func() time.Time
 
+	// writeDeadline sets the write deadline of c. When not set it defaults to
+	// c.SetWriteDeadline; tests use it to observe or fail the deadline setup.
+	writeDeadline func(time.Time) error
+
 	// closing is channel used to indicate to go routines that the secure channel is closing
 	closing      chan struct{}
 	disconnected chan struct{}
@@ -1663,6 +1667,10 @@ func (s *SecureChannel) SendRequestWithTimeout(ctx context.Context, req ua.Reque
 	return s.sendRequestWithTimeout(ctx, req, s.nextRequestID(), active, authToken, timeout, h)
 }
 
+// sendAsyncWithTimeout writes a request and returns the channel its
+// response arrives on. When the send fails, the request's handler is
+// removed again and the SequenceNumber is put back unless a byte reached
+// the socket.
 func (s *SecureChannel) sendAsyncWithTimeout(
 	ctx context.Context,
 	req ua.Request,
@@ -1705,8 +1713,12 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		if err != nil && !wrote {
 			s.sendSequenceNumber = seq
 		}
+		// Whoever pops a handler owns its channel and may close it: the
+		// dispatcher and failPending only send to channels they popped.
 		if err != nil && registered {
-			s.popHandler(reqID)
+			if ch, ok := s.popHandler(reqID); ok {
+				close(ch)
+			}
 		}
 	}()
 
@@ -1759,19 +1771,34 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, err
 		}
 
+		// Each chunk gets the service timeout, but never past the
+		// caller's own deadline.
+		deadline := s.timeNow().Add(timeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		if err = s.setWriteDeadline(deadline); err != nil {
+			return nil, err
+		}
+
 		// A short write that returns an error has still put bytes on the
 		// socket, so the SequenceNumber is spent. Record that before
 		// checking err.
 		var n int
-		s.c.SetWriteDeadline(time.Now().Add(timeout))
 		n, err = s.c.Write(chunk)
 		if n > 0 {
 			wrote = true
 		}
+		clearErr := s.setWriteDeadline(time.Time{})
 		if err != nil {
 			return nil, err
 		}
-		s.c.SetWriteDeadline(time.Time{})
+		if clearErr != nil {
+			return nil, clearErr
+		}
+		if n != len(chunk) {
+			return nil, io.ErrShortWrite
+		}
 
 		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
@@ -1971,6 +1998,13 @@ func (s *SecureChannel) close() error {
 	}
 
 	return io.EOF
+}
+
+func (s *SecureChannel) setWriteDeadline(t time.Time) error {
+	if s.writeDeadline != nil {
+		return s.writeDeadline(t)
+	}
+	return s.c.SetWriteDeadline(t)
 }
 
 func (s *SecureChannel) timeNow() time.Time {

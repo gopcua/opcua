@@ -6,13 +6,14 @@ only what is specific to the securechannel package.
 A row here scores what the **SecureChannel** does between the transport
 and the algorithms: OPC 10000-6 §6.7 and OPC 10000-4 §5.6 govern the
 channel's lifecycle and the verification of the chunks it carries, and
-gopcua's `uasc` package is that channel in code. The rows score six
+gopcua's `uasc` package is that channel in code. The rows score seven
 behaviours a client sees from the wire: a security token's life measured
 on the client's clock, the channel's survival of a ServiceFault, the
 rejection of a chunk secured with an expired token, the verification
 of the sequence numbers the channel receives, the report of a server's
-Error message to the caller that dialled, and the sequence numbers the
-client writes after a request that never reached the wire.
+Error message to the caller that dialled, the sequence numbers the
+client writes after a request that never reached the wire, and a send
+to a peer that stopped reading giving up at the caller's deadline.
 
 What the package does not score: the HEL/ACK exchange that precedes the
 OPN is `../transport`'s, the algorithms inside the OPN are

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -702,6 +703,216 @@ func TestNewSecureChannel(t *testing.T) {
 		_, err := NewSecureChannel("", &uacp.Conn{}, cfg, make(chan error))
 		require.ErrorContains(t, err, "invalid channel config: Security policy 'http://opcfoundation.org/UA/SecurityPolicy#Basic256' requires a private key")
 	})
+}
+
+// requestEncodingHook injects a request-body encoder failure after handler registration.
+type requestEncodingHook struct {
+	encode func() ([]byte, error)
+}
+
+// Encode exercises the ordinary ExtensionObject binary-encoder boundary.
+func (h *requestEncodingHook) Encode() ([]byte, error) { return h.encode() }
+
+// newTestRequestChannel creates a real connected transport without a receive dispatcher.
+func newTestRequestChannel(t *testing.T) (*SecureChannel, *channelInstance, *net.TCPConn) {
+	t.Helper()
+
+	// Dial before accepting: the listen backlog completes the handshake, so no
+	// goroutine or timer is needed to pair the two ends.
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skipf("tcp listen not permitted in this environment: %v", err)
+		}
+		t.Fatalf("ListenTCP() failed: %v", err)
+	}
+	defer ln.Close()
+	sender, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+	require.NoError(t, err)
+	t.Cleanup(func() { sender.Close() })
+	peer, err := ln.AcceptTCP()
+	require.NoError(t, err)
+	t.Cleanup(func() { peer.Close() })
+
+	c, err := uacp.NewConn(sender, nil)
+	require.NoError(t, err)
+	s := &SecureChannel{
+		c: c, handlers: make(map[uint32]chan *MessageBody),
+		cfg: &Config{SecurityMode: ua.MessageSecurityModeNone, SecurityPolicyURI: ua.SecurityPolicyURINone, RequestTimeout: time.Second},
+	}
+	instance := newChannelInstance(s)
+	instance.state = channelActive
+	instance.maxBodySize = 1024
+	return s, instance, peer
+}
+
+// readTestChunks closes the sender and returns the sizes of the whole chunks
+// it had written, so nothing depends on how long the peer waits for data.
+func readTestChunks(t *testing.T, s *SecureChannel, peer *net.TCPConn) []uint32 {
+	t.Helper()
+	require.NoError(t, s.c.Close())
+	var sizes []uint32
+	for {
+		var header [8]byte
+		if _, err := io.ReadFull(peer, header[:]); err != nil {
+			require.ErrorIs(t, err, io.EOF, "the stream must end on a chunk boundary")
+			return sizes
+		}
+		size := binary.LittleEndian.Uint32(header[4:])
+		require.GreaterOrEqual(t, size, uint32(8))
+		require.LessOrEqual(t, size, uint32(4096))
+		_, err := io.CopyN(io.Discard, peer, int64(size-8))
+		require.NoError(t, err)
+		sizes = append(sizes, size)
+	}
+}
+
+// TestSendAsyncFailureRemovesHandler covers failures before any successful request send.
+func TestSendAsyncFailureRemovesHandler(t *testing.T) {
+	errDeadline := errors.New("injected write deadline failure")
+
+	// Context, encoding and transport failures occur on both sides of handler registration.
+	for _, fault := range []string{
+		"already-cancelled", "header-cancelled", "encode-error", "encode-cancelled",
+		"closed-transport", "write-error", "deadline-setup-error", "deadline-clear-error",
+	} {
+		t.Run(fault, func(t *testing.T) {
+			s, instance, peer := newTestRequestChannel(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var request ua.Request = &ua.ReadRequest{}
+
+			// The registered handler is captured from inside the send, so the
+			// test can check that it was closed and not only unmapped.
+			var handler chan *MessageBody
+			captureHandler := func() {
+				s.handlersMu.Lock()
+				defer s.handlersMu.Unlock()
+				if ch := s.handlers[42]; ch != nil {
+					handler = ch
+				}
+			}
+			s.writeDeadline = func(d time.Time) error {
+				captureHandler()
+				switch {
+				case fault == "deadline-setup-error" && !d.IsZero():
+					return errDeadline
+				case fault == "deadline-clear-error" && d.IsZero():
+					return errDeadline
+				case fault == "write-error" && !d.IsZero():
+					// Arm the deadline, then lose the transport before the write.
+					require.NoError(t, s.c.SetWriteDeadline(d))
+					return s.c.Close()
+				}
+				return s.c.SetWriteDeadline(d)
+			}
+
+			// Inject only the boundary being checked, leaving the real framing path intact.
+			switch fault {
+			case "already-cancelled":
+				cancel()
+			case "header-cancelled":
+				s.time = func() time.Time { cancel(); return time.Now() }
+			case "encode-error", "encode-cancelled":
+				request = &ua.HistoryReadRequest{HistoryReadDetails: &ua.ExtensionObject{
+					TypeID: ua.NewTwoByteExpandedNodeID(1), EncodingMask: ua.ExtensionObjectBinary,
+					Value: &requestEncodingHook{encode: func() ([]byte, error) {
+						// A body encoder runs after the response handler has been installed.
+						captureHandler()
+						if fault == "encode-cancelled" {
+							cancel()
+							return []byte{0}, nil
+						}
+						return nil, ua.StatusBadEncodingError
+					}},
+				}}
+			case "closed-transport":
+				require.NoError(t, s.c.Close())
+			}
+			response, err := s.sendAsyncWithTimeout(ctx, request, 42, instance, nil, true, time.Second)
+			require.Error(t, err)
+			require.Nil(t, response)
+			require.Empty(t, s.handlers)
+			if strings.HasPrefix(fault, "deadline-") {
+				require.ErrorIs(t, err, errDeadline)
+			}
+			if fault == "write-error" {
+				// The failed write wins over the failed deadline reset that follows it.
+				require.ErrorIs(t, err, net.ErrClosed)
+			}
+
+			// Every fault after registration must close the handler it removed.
+			switch fault {
+			case "already-cancelled", "header-cancelled":
+			default:
+				require.NotNil(t, handler, "the fault must hit after handler registration")
+			}
+			if handler != nil {
+				select {
+				case _, ok := <-handler:
+					require.False(t, ok, "a removed handler must not carry a response")
+				default:
+					t.Fatal("the removed response handler was left open")
+				}
+			}
+
+			// Only a failed deadline reset comes after the request was written;
+			// every other fault must leave nothing on the peer.
+			if fault == "closed-transport" || fault == "write-error" {
+				written, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				require.Empty(t, written)
+				return
+			}
+			chunks := readTestChunks(t, s, peer)
+			if fault == "deadline-clear-error" {
+				require.Len(t, chunks, 1)
+			} else {
+				require.Empty(t, chunks)
+			}
+		})
+	}
+}
+
+// TestSendAsyncCallerDeadlineBoundsAllChunks checks that every chunk's write
+// deadline is capped by the caller's deadline, not only by the request timeout.
+func TestSendAsyncCallerDeadlineBoundsAllChunks(t *testing.T) {
+	s, instance, peer := newTestRequestChannel(t)
+	callerDeadline := time.Now().Add(time.Hour)
+	ctx, cancel := context.WithDeadline(context.Background(), callerDeadline)
+	defer cancel()
+
+	// Record every deadline the send arms, and still apply it to the socket.
+	var deadlines []time.Time
+	s.writeDeadline = func(d time.Time) error {
+		deadlines = append(deadlines, d)
+		return s.c.SetWriteDeadline(d)
+	}
+	request := &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{
+		NodeID: ua.NewNumericNodeID(1, 1), AttributeID: ua.AttributeIDValue,
+		Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(make([]byte, 3*1024))},
+	}}}
+
+	// The request timeout lies beyond the caller's deadline, so only the cap
+	// can make the caller's deadline the one armed for a chunk.
+	response, err := s.sendAsyncWithTimeout(ctx, request, 42, instance, nil, true, 2*time.Hour)
+	require.NoError(t, err)
+	require.NotNil(t, response)
+
+	chunks := readTestChunks(t, s, peer)
+	require.Greater(t, len(chunks), 2, "the request must span several chunks")
+
+	// Every deadline armed for a chunk is the caller's, and none stays armed
+	// after the send.
+	armed := 0
+	for i, d := range deadlines {
+		if !d.IsZero() {
+			armed++
+			require.True(t, d.Equal(callerDeadline), "call %d armed %v, want the caller's deadline %v", i+1, d, callerDeadline)
+		}
+	}
+	require.NotZero(t, armed)
+	require.True(t, deadlines[len(deadlines)-1].IsZero(), "the write deadline must be cleared after the send")
 }
 
 const chunkedResponseTestTimeout = 2 * time.Second
