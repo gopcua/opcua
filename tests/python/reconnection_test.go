@@ -27,7 +27,20 @@ func TestAutoReconnection(t *testing.T) {
 	srv := NewPythonServer("reconnection_server.py")
 	defer srv.Close()
 
-	c, err := opcua.NewClient(srv.Endpoint, srv.Opts...)
+	// c.State() is a snapshot: a reconnect to localhost can finish between two
+	// reads, so take every state change from the callback instead.
+	downC := make(chan struct{}, 1)
+	opts := append(srv.Opts, opcua.StateChangedFunc(func(s opcua.ConnState) {
+		if s == opcua.Connected {
+			return
+		}
+		select {
+		case downC <- struct{}{}:
+		default:
+		}
+	}))
+
+	c, err := opcua.NewClient(srv.Endpoint, opts...)
 	require.NoError(t, err, "NewClient failed")
 
 	err = c.Connect(ctx)
@@ -94,50 +107,41 @@ func TestAutoReconnection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 
-			msg := <-ch
-			require.NoError(t, msg.Error, "No error expected for first value")
+			select {
+			case <-time.After(reconnectionTimeout):
+				require.Fail(t, "Timeout reached, no value arrived before the failure was triggered")
+			case msg := <-ch:
+				require.NoError(t, msg.Error, "No error expected for first value")
+			}
 
-			downC := make(chan struct{}, 1)
-			dTimeout := time.NewTimer(disconnectTimeout)
+			// drop state changes left over from the previous subtest
+			select {
+			case <-downC:
+			default:
+			}
+
 			go c.Call(ctx, tt.req)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				// make sure the connection is down
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-						if c.State() != opcua.Connected {
-							downC <- struct{}{}
-							return
-						}
-						// HACK: scanning the state of client to determine if the connection has failed
-						// is not good pratice, as with powerful machine the reconnection could be faster
-						// then 1 ms and it will not detect the change, a solution could be a state event
-						// or a reconnection counter
-						time.Sleep(1 * time.Millisecond)
-					}
-				}
-			}()
-
 			select {
-			case <-dTimeout.C:
-				cancel()
+			case <-time.After(disconnectTimeout):
 				require.Fail(t, "Timeout reached, the connection did not go down as expected")
 			case <-downC:
 			}
+
+			// A notification already in flight when the channel failed can still
+			// arrive. Wait for the reconnect before taking the next value, so the
+			// value comes from the restored subscription.
+			require.Eventually(t, func() bool { return c.State() == opcua.Connected },
+				reconnectionTimeout, 10*time.Millisecond, "Timeout reached, reconnection failed")
 
 			// empty out the channel
 			for len(ch) > 0 {
 				<-ch
 			}
 
-			rTimeout := time.NewTimer(reconnectionTimeout)
 			select {
-			case <-rTimeout.C:
-				require.Fail(t, "Timeout reached, reconnection failed")
+			case <-time.After(reconnectionTimeout):
+				require.Fail(t, "Timeout reached, no value after the reconnect")
 			case msg := <-ch:
 				require.NoError(t, msg.Error)
 			}

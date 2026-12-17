@@ -929,20 +929,24 @@ func TestSendAsyncPartialMessageClosesConnection(t *testing.T) {
 		require.Less(t, 1+len(written), 8<<20, "the chunk must have been cut off")
 	})
 
-	// The caller's context ends after the first of several chunks.
-	t.Run("cancelled between chunks", func(t *testing.T) {
+	// Setting the write deadline of the second chunk fails after the
+	// first chunk is on the wire.
+	t.Run("failure between chunks", func(t *testing.T) {
 		s, instance, peer := newTestRequestChannel(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		errDeadline := errors.New("injected write deadline failure")
+		var set int
 		s.writeDeadline = func(d time.Time) error {
-			if d.IsZero() {
-				cancel() // after the first chunk is written
+			if !d.IsZero() {
+				set++
+				if set == 2 {
+					return errDeadline
+				}
 			}
 			return s.c.SetWriteDeadline(d)
 		}
 
-		response, err := s.sendAsyncWithTimeout(ctx, bigWrite(3*1024), 42, instance, nil, true, time.Second)
-		require.ErrorIs(t, err, context.Canceled)
+		response, err := s.sendAsyncWithTimeout(context.Background(), bigWrite(3*1024), 42, instance, nil, true, time.Second)
+		require.ErrorIs(t, err, errDeadline)
 		require.Nil(t, response)
 		require.Empty(t, s.handlers)
 		require.ErrorIs(t, s.c.Close(), io.EOF, "the connection must already be closed")

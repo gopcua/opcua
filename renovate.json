@@ -1,0 +1,66 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "enabledManagers": ["gomod", "github-actions", "custom.regex"],
+  "rangeStrategy": "bump",
+  "labels": ["dependencies"],
+  "commitMessagePrefix": "[renovate]chore(deps):",
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "minimumReleaseAge": "7 days",
+  "timezone": "Europe/Berlin",
+  "schedule": ["* * * * 0"],
+  "separateMajorMinor": false,
+  "fetchChangeLogs": "off",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "prConcurrentLimit": 5
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track the go directive in go.mod as the golang Docker image, so a Go release reaches a pull request without the release age or the schedule",
+      "managerFilePatterns": ["/(^|/)go\\.mod$/"],
+      "matchStrings": ["(?:^|\\n)go (?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)\\n"],
+      "depNameTemplate": "golang",
+      "datasourceTemplate": "docker",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+(?:\\.\\d+)?)(?:-.*)?$"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "One pull request for all Go module updates",
+      "matchManagers": ["gomod"],
+      "groupName": "All dependencies",
+      "groupSlug": "all-deps"
+    },
+    {
+      "description": "The go directive is updated by the custom manager above, not by the gomod manager",
+      "matchDepNames": ["go"],
+      "matchManagers": ["gomod"],
+      "enabled": false
+    },
+    {
+      "description": "A Go release proposes its directive bump at once: Go security fixes ship as Go releases, and GitHub's advisories cannot be relied on to route them",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["golang"],
+      "groupName": "golang",
+      "groupSlug": "golang",
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
+      "groupName": "github-actions",
+      "groupSlug": "github-actions",
+      "prConcurrentLimit": 1
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "github-actions major updates",
+      "groupSlug": "github-actions-major",
+      "prConcurrentLimit": 1
+    }
+  ]
+}
