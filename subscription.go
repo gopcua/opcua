@@ -183,7 +183,7 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 	// Part 4, 5.13.2.2 CreateMonitoredItems Service Parameters
 	subID, gen := s.idAndGeneration()
 	req := &ua.CreateMonitoredItemsRequest{
-		SubscriptionID:     s.ID(),
+		SubscriptionID:     subID,
 		TimestampsToReturn: ts,
 		ItemsToCreate:      items,
 	}
@@ -285,7 +285,7 @@ func (s *Subscription) deleteUnreportedItems(ctx context.Context, subID uint32, 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.c.RequestTimeout())
 	defer cancel()
 	req := &ua.DeleteMonitoredItemsRequest{
-		SubscriptionID:   s.ID(),
+		SubscriptionID:   subID,
 		MonitoredItemIDs: ids,
 	}
 	var dres *ua.DeleteMonitoredItemsResponse
@@ -342,12 +342,13 @@ func (s *Subscription) ModifyMonitoredItems(ctx context.Context, ts ua.Timestamp
 	stats.Subscription().Add("ModifyMonitoredItems", 1)
 	stats.Subscription().Add("ModifiedMonitoredItems", int64(len(items)))
 
+	subID := s.ID()
 	var err error
 	s.itemsMu.Lock()
 	for _, item := range items {
 		id := item.MonitoredItemID
 		if _, exists := s.items[id]; !exists {
-			err = fmt.Errorf("sub %d: cannot modify unknown monitored item id: %d", s.ID(), id)
+			err = fmt.Errorf("sub %d: cannot modify unknown monitored item id: %d", subID, id)
 			break
 		}
 	}
@@ -358,7 +359,7 @@ func (s *Subscription) ModifyMonitoredItems(ctx context.Context, ts ua.Timestamp
 	}
 
 	req := &ua.ModifyMonitoredItemsRequest{
-		SubscriptionID:     s.ID(),
+		SubscriptionID:     subID,
 		TimestampsToReturn: ts,
 		ItemsToModify:      items,
 	}
@@ -403,11 +404,12 @@ func (s *Subscription) SetMonitoringMode(ctx context.Context, monitoringMode ua.
 	stats.Subscription().Add("SetMonitoringMode", 1)
 	stats.Subscription().Add("SetMonitoringModeMonitoredItems", int64(len(monitoredItemIDs)))
 
+	subID := s.ID()
 	var err error
 	s.itemsMu.Lock()
 	for _, id := range monitoredItemIDs {
 		if _, exists := s.items[id]; !exists {
-			err = fmt.Errorf("sub %d: cannot set monitoring mode for unknown monitored item id: %d", s.ID(), id)
+			err = fmt.Errorf("sub %d: cannot set monitoring mode for unknown monitored item id: %d", subID, id)
 			break
 		}
 	}
@@ -418,7 +420,7 @@ func (s *Subscription) SetMonitoringMode(ctx context.Context, monitoringMode ua.
 	}
 
 	req := &ua.SetMonitoringModeRequest{
-		SubscriptionID:   s.ID(),
+		SubscriptionID:   subID,
 		MonitoringMode:   monitoringMode,
 		MonitoredItemIDs: monitoredItemIDs,
 	}
