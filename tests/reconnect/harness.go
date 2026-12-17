@@ -232,7 +232,8 @@ type recorder struct {
 	// rather than missing items.
 	anyMonitored bool
 	// seqAtRecreate is lastSeq at the moment the first CreateSubscription
-	// after the drop arrived; zero while none has. Everything above it was
+	// after the drop arrived on a connection other than the dropped one; zero
+	// while none has. Everything above it was
 	// created for the replacement subscription, so it is the line between data
 	// the client was still being given on the old one and data it earned by
 	// recreating.
@@ -427,9 +428,9 @@ func (o *recorder) recordDropStarted() {
 // the server had created when the loss was made. The counter is frozen before
 // the further lost notifications are created, so they are not counted as
 // notifications the stream lost. It also freezes the length of the request
-// log, so requestTimelineAtDrop names the requests that arrived before the
-// loss and none that a redial recorded after it. Unlike dropAt, both describe
-// the loss, which the close completes.
+// log, so requestTimelineAtDrop names the requests recorded before the drop
+// was marked applied; a quick redial can already have added some. Unlike
+// dropAt, both describe the loss, which the close completes.
 func (o *recorder) recordDropApplied(furtherLost int) {
 	o.mu.Lock()
 	o.dropApplied = true
@@ -585,14 +586,18 @@ func (o *recorder) answerAcks(n int) []ua.StatusCode {
 // a reader that could find the third without the second -- or the second
 // without the third -- would have two answers to "did the client replace the
 // subscription" and no reason for them to agree.
-func (o *recorder) recordNewSubscription() {
+func (o *recorder) recordNewSubscription(connID int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.anyMonitored = false
 	// recreateAfter is the flag rather than seqAtRecreate, because
 	// seqAtRecreate is a sequence number and nothing here forbids it being
-	// zero, while a recorded request count cannot be.
-	if o.dropApplied && o.recreateAfter == 0 {
+	// zero, while a recorded request count cannot be. dropStarted rather than
+	// dropApplied, because a client can redial and recreate before the drop
+	// watcher gets to mark the drop applied; and not on the dropped
+	// connection, which can still hand over a request it read before the
+	// reset.
+	if o.dropStarted && connID != o.heldConn && o.recreateAfter == 0 {
 		o.seqAtRecreate = o.lastSeq
 		o.recreateAfter = len(o.requests)
 	}
@@ -863,8 +868,9 @@ type runRecord struct {
 	// answer.
 	ResentSeq uint32
 	// SeqAtRecreate is the highest sequence number the server had created when
-	// the client's first CreateSubscription after the drop arrived, and zero
-	// when no such request arrived. A notification above it was created for
+	// the client's first CreateSubscription after the drop arrived on a
+	// connection other than the dropped one, and zero when no such request
+	// arrived. A notification above it was created for
 	// the subscription the client put in place of the old one, and the server
 	// creates none at all until something is monitored on that subscription,
 	// so a delivery above it is the client receiving data again on a
@@ -1370,7 +1376,7 @@ func (s *server) answer(connID int, req ua.Request) ua.Response {
 		}
 
 	case *ua.CreateSubscriptionRequest:
-		s.rec.recordNewSubscription()
+		s.rec.recordNewSubscription(connID)
 		return &ua.CreateSubscriptionResponse{
 			ResponseHeader:            newResponseHeader(h, ua.StatusOK),
 			SubscriptionID:            SubID,
