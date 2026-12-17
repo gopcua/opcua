@@ -121,7 +121,12 @@ type deliveryRecord struct {
 type recorder struct {
 	mu       sync.Mutex
 	requests []requestRecord
-	accepts  []time.Time // when each connection was accepted, refused ones included
+	// last is the newest time stamp handed out; see stamp.
+	last time.Time
+	// now is the clock stamp reads; nil is time.Now. Only the harness's
+	// own test sets it.
+	now     func() time.Time
+	accepts []time.Time // when each connection was accepted, refused ones included
 
 	// publishes is how many Publish requests have been recorded so far, so
 	// a scenario watching a run that has not ended can ask for one number
@@ -254,7 +259,7 @@ type recorder struct {
 // recordDelivery is the application callback's one mutation.
 func (o *recorder) recordDelivery(seq uint32) {
 	o.mu.Lock()
-	o.deliveries = append(o.deliveries, deliveryRecord{Seq: seq, At: time.Now()})
+	o.deliveries = append(o.deliveries, deliveryRecord{Seq: seq, At: o.stamp()})
 	o.mu.Unlock()
 }
 
@@ -379,9 +384,26 @@ func (o *recorder) recordActivationFault(req ua.Request, resp ua.Response) {
 	o.mu.Unlock()
 }
 
+// stamp returns the time of an event recorded now, later than every stamp
+// before it. The caller holds o.mu. On Windows the clock can return the same
+// time for two events a millisecond apart, and a delivery or accept stamped
+// with the drop's time would not count as after the drop.
+func (o *recorder) stamp() time.Time {
+	now := time.Now
+	if o.now != nil {
+		now = o.now
+	}
+	t := now()
+	if !t.After(o.last) {
+		t = o.last.Add(time.Nanosecond)
+	}
+	o.last = t
+	return t
+}
+
 func (o *recorder) recordConn() {
 	o.mu.Lock()
-	o.accepts = append(o.accepts, time.Now())
+	o.accepts = append(o.accepts, o.stamp())
 	o.mu.Unlock()
 }
 
@@ -396,7 +418,7 @@ func (o *recorder) isDropStarted() bool {
 func (o *recorder) recordDropStarted() {
 	o.mu.Lock()
 	o.dropStarted = true
-	o.dropAt = time.Now()
+	o.dropAt = o.stamp()
 	o.mu.Unlock()
 }
 
