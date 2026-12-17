@@ -89,11 +89,15 @@ var monitoredNode = ua.NewStringNodeID(1, "reconnect.value")
 // them, and is meaningless on any other service. It is empty both for a
 // Publish that acknowledged nothing and for every request that is not a
 // Publish, so a reader that needs to tell those apart checks Service first.
+//
+// Monitored is the NodeID strings a CreateMonitoredItemsRequest asked to
+// create, in request order, and is empty on any other service.
 type requestRecord struct {
 	Conn         int
 	Service      string
 	RepublishSeq uint32
 	Acks         []ack
+	Monitored    []string
 }
 
 // ack is one SubscriptionAcknowledgement the client put in a Publish.
@@ -105,6 +109,7 @@ type ack struct {
 // reach the recorder's live state.
 func (r requestRecord) clone() requestRecord {
 	r.Acks = append([]ack(nil), r.Acks...)
+	r.Monitored = append([]string(nil), r.Monitored...)
 	return r
 }
 
@@ -292,6 +297,12 @@ func (o *recorder) recordRequest(connID int, req ua.Request) {
 		}
 	case *ua.RepublishRequest:
 		rr.RepublishSeq = r.RetransmitSequenceNumber
+	case *ua.CreateMonitoredItemsRequest:
+		for _, item := range r.ItemsToCreate {
+			if item != nil && item.ItemToMonitor != nil && item.ItemToMonitor.NodeID != nil {
+				rr.Monitored = append(rr.Monitored, item.ItemToMonitor.NodeID.String())
+			}
+		}
 	}
 	o.mu.Lock()
 	if rr.Service == "ActivateSessionRequest" {
@@ -1390,7 +1401,15 @@ func (s *server) answer(connID int, req ua.Request) ua.Response {
 			s.rec.recordItemsMonitored()
 		}
 		results := make([]*ua.MonitoredItemCreateResult, len(r.ItemsToCreate))
-		for i := range r.ItemsToCreate {
+		for i, item := range r.ItemsToCreate {
+			if s.opts.RejectsMonitoredNode != nil && item != nil && item.ItemToMonitor != nil &&
+				item.ItemToMonitor.NodeID != nil &&
+				item.ItemToMonitor.NodeID.String() == s.opts.RejectsMonitoredNode.String() {
+				// OPC 10000-4 §5.13.2.2 (Table 63): no monitoredItemId
+				// unless the item was created.
+				results[i] = &ua.MonitoredItemCreateResult{StatusCode: ua.StatusBadNodeIDUnknown}
+				continue
+			}
 			results[i] = &ua.MonitoredItemCreateResult{
 				StatusCode:              ua.StatusOK,
 				MonitoredItemID:         uint32(i + 1),
@@ -1749,6 +1768,12 @@ type runOptions struct {
 	// would tell it the opposite. Without the option every Publish response
 	// keeps the empty Results list it has always carried.
 	RejectsFirstAck bool
+	// RejectsMonitoredNode, when set, makes the server refuse every
+	// MonitoredItem created on that node: the CreateMonitoredItems call is
+	// answered Good, and that item's result carries Bad_NodeIdUnknown and no
+	// monitoredItemId, the operation-level refusal of OPC 10000-4 §5.13.2.4
+	// (Table 65). Every other item is created as before.
+	RejectsMonitoredNode *ua.NodeID
 	// HeldPublishOnCommand holds the stream's second Publish - the first
 	// after the first answered one, whose notification the run withholds -
 	// and answers it with nothing until the test calls answerHeldPublish,
