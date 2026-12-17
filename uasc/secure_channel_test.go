@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -898,6 +899,9 @@ func TestSendAsyncPartialMessageClosesConnection(t *testing.T) {
 	// buffers is only partly written: the peer reads one byte, which proves
 	// the write has started, and then stops reading.
 	t.Run("deadline mid-chunk", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("on Windows the loopback write completes before the deadline expires, so the chunk is never cut off")
+		}
 		s, instance, peer := newTestRequestChannel(t)
 		require.NoError(t, s.c.SetWriteBuffer(4096))
 		require.NoError(t, peer.SetReadBuffer(4096))
