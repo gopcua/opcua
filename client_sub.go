@@ -100,6 +100,14 @@ func (c *Client) recreateSubscription(ctx context.Context, id uint32) error {
 		return ua.StatusBadSubscriptionIDInvalid
 	}
 
+	// A cleanup of monitored items (see deleteUnreportedItems) must not
+	// cross into the replacement, which can get the old numeric ID back.
+	sub.recreateMu.Lock()
+	defer sub.recreateMu.Unlock()
+	sub.paramsMu.Lock()
+	sub.generation++
+	sub.paramsMu.Unlock()
+
 	sub.recreate_delete(ctx)
 
 	// the subscription stays registered under its old id until the replacement
@@ -169,6 +177,30 @@ func (c *Client) transferSubscriptions(ctx context.Context, ids []uint32) (*ua.T
 		return safeAssign(v, &res)
 	})
 	return res, err
+}
+
+// splitTransferredSubscriptions splits subscription ids into the ones the
+// server says it transferred and the ones it did not, from the results of
+// the TransferSubscriptionsRequest for subIDs. OPC 10000-4 5.14.3.2 sizes
+// and orders the results like the request's subscriptionIds, so a response
+// with another number of results is malformed: every id goes back to
+// recreate rather than being indexed by a result position.
+func splitTransferredSubscriptions(dlog *log.Logger, subIDs []uint32, results []*ua.TransferResult) (transferred, recreate []uint32, availableSeqs map[uint32][]uint32) {
+	availableSeqs = map[uint32][]uint32{}
+	if len(results) != len(subIDs) {
+		return nil, subIDs, availableSeqs
+	}
+	for i, id := range subIDs {
+		switch results[i].StatusCode {
+		case ua.StatusBadSubscriptionIDInvalid:
+			dlog.Printf("sub %d: transfer subscription failed", id)
+			recreate = append(recreate, id)
+		default:
+			transferred = append(transferred, id)
+			availableSeqs[id] = results[i].AvailableSequenceNumbers
+		}
+	}
+	return transferred, recreate, availableSeqs
 }
 
 // republishSubscriptions sends republish requests for the given subscription id.
@@ -281,7 +313,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 				c.subMux.Unlock()
 
 				if !dup {
-					c.notifySubscription(ctx, sub, res.NotificationMessage)
+					c.notifySubscription(ctx, sub, req.SubscriptionID, res.NotificationMessage)
 				}
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
 
@@ -384,21 +416,16 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
+// notifySubscription labels each notification with subID, the ID the
+// notifications were published for: a reconnect that recreates sub changes
+// sub's ID concurrently.
+func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, subID uint32, notif *ua.NotificationMessage) {
 	// todo(fs): response.Results contains the status codes of which messages were
 	// todo(fs): were successfully removed from the transmission queue on the server.
 	// todo(fs): The client sent the list of ids in the *previous* PublishRequest.
 	// todo(fs): If we want to handle them then we probably need to keep track
 	// todo(fs): of the message ids we have ack'ed.
 	// todo(fs): see discussion in https://github.com/gopcua/opcua/issues/337
-
-	// the id is read under subMux because recreateSubscription's
-	// recreate_create writes it while holding the lock, and the publish loop
-	// reaches this function after releasing it. The lock covers the read
-	// alone: sub.notify below sends on a channel the application reads.
-	c.subMux.RLock()
-	subID := sub.SubscriptionID
-	c.subMux.RUnlock()
 
 	if notif == nil {
 		sub.notify(ctx, &PublishNotificationData{
@@ -747,7 +774,7 @@ func (c *Client) publish(ctx context.Context) error {
 			return nil
 		}
 
-		c.notifySubscription(ctx, sub, res.NotificationMessage)
+		c.notifySubscription(ctx, sub, res.SubscriptionID, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
 	}
 

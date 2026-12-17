@@ -156,9 +156,10 @@ func dataNotification(seq uint32) *ua.NotificationMessage {
 // identifies the subscription the notification belongs to (OPC 10000-4
 // §5.14.5 Publish), and a reconnect recreates a subscription -- replacing
 // that id under subMux -- while the publish loop may be reporting a
-// notification, so notifySubscription has to read it under the same lock.
+// notification, so notifySubscription takes the id from the caller, which
+// has it from the Publish response, and reads nothing the recreate writes.
 // The test drives both paths against one subscription at once and fails
-// under -race if the read side stops taking the lock.
+// under -race if notifySubscription reads the recreated fields unlocked.
 //
 // Run it with -race:
 //
@@ -166,8 +167,8 @@ func dataNotification(seq uint32) *ua.NotificationMessage {
 //
 // A report is a "WARNING: DATA RACE" pairing the write at
 // (*Subscription).recreate_create (subscription.go, on s.SubscriptionID)
-// with the read at (*Client).notifySubscription (client_sub.go, on
-// sub.SubscriptionID). The test guards that pair alone: nothing in it reads
+// with a read in (*Client).notifySubscription (client_sub.go). The test
+// guards that pair alone: nothing in it reads
 // sub.lastSeq or sub.nextSeq, so the sequence-number half of the fix is
 // covered by the locking in sendRepublishRequests, not by this test.
 func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
@@ -212,7 +213,7 @@ func TestRecreateSubscriptionRacesNotifySubscription(t *testing.T) {
 				return
 			default:
 			}
-			c.notifySubscription(ctx, sub, dataNotification(2))
+			c.notifySubscription(ctx, sub, 1, dataNotification(2))
 			select {
 			case <-notifs:
 			default:

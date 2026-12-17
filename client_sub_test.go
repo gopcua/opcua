@@ -4,6 +4,7 @@ import (
 	"context"
 	"expvar"
 	"io"
+	"log"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,10 @@ func (c *stubClient) Send(ctx context.Context, req ua.Request, h func(ua.Respons
 	c.mu.Lock()
 	c.requests = append(c.requests, req)
 	c.mu.Unlock()
+	// Like uasc, a request whose context is done is not sent.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return c.send(req, h)
 }
 
@@ -397,6 +402,156 @@ func TestMonitorSubscriptionsSnapshotsStateBeforePublish(t *testing.T) {
 	}
 	require.False(t, c.publishPaused.Load(),
 		"self-pause overwrote a resume that landed during the publish")
+}
+
+// TestSubscriptionMonitorRejectsShortResults guards CreateMonitoredItems
+// against a server that returns fewer results than the request had items.
+// OPC 10000-4 5.13.2.2 sizes and orders the results like the request's
+// itemsToCreate, so a shorter answer is malformed and has to come back as an
+// error rather than as a panic on the caller's goroutine.
+func TestSubscriptionMonitorRejectsShortResults(t *testing.T) {
+	items := []*ua.MonitoredItemCreateRequest{
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(0, 2258), ua.AttributeIDValue, 1),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(0, 2259), ua.AttributeIDValue, 2),
+	}
+
+	emptyResults := func(req ua.Request, h func(ua.Response) error) error {
+		return h(&ua.CreateMonitoredItemsResponse{
+			ResponseHeader: &ua.ResponseHeader{},
+		})
+	}
+	shortResults := func(req ua.Request, h func(ua.Response) error) error {
+		if del, ok := req.(*ua.DeleteMonitoredItemsRequest); ok {
+			return h(&ua.DeleteMonitoredItemsResponse{
+				ResponseHeader: &ua.ResponseHeader{},
+				Results:        make([]ua.StatusCode, len(del.MonitoredItemIDs)),
+			})
+		}
+		return h(&ua.CreateMonitoredItemsResponse{
+			ResponseHeader: &ua.ResponseHeader{},
+			Results: []*ua.MonitoredItemCreateResult{{
+				StatusCode:      ua.StatusOK,
+				MonitoredItemID: 1,
+			}},
+		})
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		sub := &Subscription{SubscriptionID: 1, c: &stubClient{send: emptyResults}, items: map[uint32]*monitoredItem{}}
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, items...)
+		require.Equal(t, ua.StatusBadUnknownResponse, err)
+	})
+
+	t.Run("shorter than the items", func(t *testing.T) {
+		sub := &Subscription{SubscriptionID: 1, c: &stubClient{send: shortResults}, items: map[uint32]*monitoredItem{}}
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, items...)
+		require.ErrorIs(t, err, ua.StatusBadUnknownResponse)
+	})
+}
+
+// TestSubscriptionModifyMonitoredItemsRejectsWrongResults guards
+// ModifyMonitoredItems against a server that returns a different number of
+// results than the request had items. OPC 10000-4 5.13.4.2 sizes and orders
+// the results like the request's itemsToModify, so a mismatched answer is
+// malformed and has to come back as an error rather than as a panic on the
+// caller's goroutine.
+func TestSubscriptionModifyMonitoredItemsRejectsWrongResults(t *testing.T) {
+	item := &ua.MonitoredItemModifyRequest{
+		MonitoredItemID: 1,
+		RequestedParameters: &ua.MonitoringParameters{
+			ClientHandle: 1,
+		},
+	}
+	newSub := func(send func(ua.Request, func(ua.Response) error) error) *Subscription {
+		return &Subscription{
+			SubscriptionID: 1,
+			c:              &stubClient{send: send},
+			items: map[uint32]*monitoredItem{
+				1: {
+					req: NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(0, 2258), ua.AttributeIDValue, 1),
+					res: &ua.MonitoredItemCreateResult{MonitoredItemID: 1},
+					ts:  ua.TimestampsToReturnBoth,
+				},
+			},
+		}
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		sub := newSub(func(req ua.Request, h func(ua.Response) error) error {
+			return h(&ua.ModifyMonitoredItemsResponse{
+				ResponseHeader: &ua.ResponseHeader{},
+			})
+		})
+		_, err := sub.ModifyMonitoredItems(context.Background(), ua.TimestampsToReturnBoth, item)
+		require.Equal(t, ua.StatusBadUnknownResponse, err)
+	})
+
+	t.Run("longer than the items", func(t *testing.T) {
+		sub := newSub(func(req ua.Request, h func(ua.Response) error) error {
+			return h(&ua.ModifyMonitoredItemsResponse{
+				ResponseHeader: &ua.ResponseHeader{},
+				Results: []*ua.MonitoredItemModifyResult{
+					{StatusCode: ua.StatusOK},
+					{StatusCode: ua.StatusOK},
+				},
+			})
+		})
+		_, err := sub.ModifyMonitoredItems(context.Background(), ua.TimestampsToReturnBoth, item)
+		require.Equal(t, ua.StatusBadUnknownResponse, err)
+	})
+}
+
+// TestSplitTransferredSubscriptions checks the reconnect state machine's
+// transfer handling against answers that carry the wrong number of results.
+// OPC 10000-4 5.14.3.2 sizes and orders TransferSubscriptions' results like
+// the request's subscriptionIds, so a mismatched answer is malformed: every
+// subscription goes back to recreate rather than being indexed by a result
+// position.
+func TestSplitTransferredSubscriptions(t *testing.T) {
+	// the reconnect state machine logs with the client's "client: monitor: "
+	// logger; the tests only need any logger to hand to it.
+	dlog := log.New(io.Discard, "", 0)
+
+	granted := func(n int) []*ua.TransferResult {
+		results := make([]*ua.TransferResult, n)
+		for i := range results {
+			results[i] = &ua.TransferResult{
+				StatusCode:               ua.StatusOK,
+				AvailableSequenceNumbers: []uint32{uint32(i + 1)},
+			}
+		}
+		return results
+	}
+
+	t.Run("granted", func(t *testing.T) {
+		transferred, recreate, seqs := splitTransferredSubscriptions(dlog, []uint32{42, 43}, granted(2))
+		require.Equal(t, []uint32{42, 43}, transferred)
+		require.Empty(t, recreate)
+		require.Equal(t, map[uint32][]uint32{42: {1}, 43: {2}}, seqs)
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		transferred, recreate, seqs := splitTransferredSubscriptions(dlog, []uint32{42}, []*ua.TransferResult{
+			{StatusCode: ua.StatusBadSubscriptionIDInvalid},
+		})
+		require.Empty(t, transferred)
+		require.Equal(t, []uint32{42}, recreate)
+		require.Empty(t, seqs)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		transferred, recreate, seqs := splitTransferredSubscriptions(dlog, []uint32{42}, nil)
+		require.Empty(t, transferred)
+		require.Equal(t, []uint32{42}, recreate)
+		require.Empty(t, seqs)
+	})
+
+	t.Run("longer than the ids", func(t *testing.T) {
+		transferred, recreate, seqs := splitTransferredSubscriptions(dlog, []uint32{42}, granted(3))
+		require.Empty(t, transferred)
+		require.Equal(t, []uint32{42}, recreate)
+		require.Empty(t, seqs)
+	})
 }
 
 // TestSeqAlreadyDelivered checks the sequence number comparison behind the
