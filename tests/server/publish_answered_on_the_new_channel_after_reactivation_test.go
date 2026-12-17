@@ -58,11 +58,10 @@
 // (subscription.go:21), about 300 s at the harness's 100 ms interval,
 // sixty times respond - so before the write the row could not tell a
 // server that routes the answer rightly from one that merely owed no
-// answer yet, and its known-bug arm fired on an absence no server owed.
-// The write queues a data-change notification, which the same table
-// answers at the subscription's next publishing interval, so the answer
-// is owed well within respond and the arm keys on the routing, not on a
-// timer. The write goes through the namespace (SetValue), the fixture's
+// answer yet. The write queues a data-change notification, which the
+// same table answers at the subscription's next publishing interval, so
+// the answer is owed well within respond and the row scores the routing,
+// not a timer. The write goes through the namespace (SetValue), the fixture's
 // own path, not through either client, so it cannot lean on the channel
 // the row is about to score. A small MaxKeepAliveCount on the row's
 // subscription would owe an answer on the keep-alive timer as well, but
@@ -71,10 +70,6 @@
 // subscribeTo's, whose parameters every row that calls it shares; the
 // write leaves both alone. Whether the notification carries fresh or
 // queued data is not this row's to score.
-// The known-bug arm keys on an absence - no answer within respond -
-// because an answer sent to a dead socket leaves nothing on the new
-// channel to key on; the re-activation succeeding on the new channel is
-// what shows the server was answering it.
 //
 // Reference stack read: open62541 sends each Publish response on
 // sub->session->channel (src/server/ua_subscription.c), its
@@ -97,10 +92,6 @@ import (
 )
 
 func TestPublishAnsweredOnTheNewChannelAfterReactivation(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the server sends every Publish response on the secure channel the subscription was created on and deletes the subscription when that send fails, so a client that re-activated its session on a new channel gets no answer and loses the subscription (https://github.com/gopcua/opcua/pull/934)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -186,16 +177,6 @@ func TestPublishAnsweredOnTheNewChannelAfterReactivation(t *testing.T) {
 	right := answered && serviceResult == ua.StatusOK && subIDAnswered == subID
 
 	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s (the write after the re-activation queued the "+
-			"notification that owed the queued Publish an answer, and none "+
-			"arrived on the new channel within %v: %v)",
-			knownBug, respond, perr)
-	case right && knownBug != "":
-		t.Errorf("this now passes (the Publish sent on the new channel was answered " +
-			"on it, naming the surviving subscription) - delete the knownBug " +
-			"constant, every arm that reads it, and anything only those arms " +
-			"used, in the commit that fixed it")
 	case right:
 		t.Logf("the Publish sent on the new channel was answered on it, naming subscription %d", subID)
 	case answered:

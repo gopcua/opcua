@@ -56,11 +56,6 @@
 // stimulus, not the outcome, and whether the server drops or keeps them
 // is a different behaviour from the one that stops it answering.
 //
-// The known-bug arm keys on an absence - no answer within respond -
-// because a wedge leaves nothing to key on; the Subscribe and Monitor
-// the row's setup completes on the same server are what show it was
-// answering before the cancel.
-//
 // Reference stack read: open62541 runs every service under one
 // serviceMutex and deletes a subscription and its monitored items
 // synchronously inside DeleteSubscriptions (UA_Subscription_delete,
@@ -79,10 +74,6 @@ import (
 )
 
 func TestCreateSubscriptionAnswersAfterCancelWithQueuedNotifications(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "a cancelled subscription's queued notifications block the monitored item service lock, the delete holds the subscription service lock waiting for it, and the next CreateSubscription wedges the server's single message loop, so no client is answered any more (https://github.com/gopcua/opcua/pull/929)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -138,14 +129,6 @@ func TestCreateSubscriptionAnswersAfterCancelWithQueuedNotifications(t *testing.
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
 	switch {
-	case (subErr != nil || !answered) && knownBug != "":
-		t.Logf("known bug: %s (CreateSubscription: %v; GetEndpoints answered: %v)",
-			knownBug, subErr, answered)
-	case subErr == nil && answered && knownBug != "":
-		t.Errorf("this now passes (the next CreateSubscription was answered and the " +
-			"server kept answering a client that never held the cancelled " +
-			"subscription) - delete the knownBug constant, every arm that reads it, " +
-			"and anything only those arms used, in the commit that fixed it")
 	case subErr == nil && answered:
 		t.Log("the next CreateSubscription was answered and the server kept answering")
 	default:

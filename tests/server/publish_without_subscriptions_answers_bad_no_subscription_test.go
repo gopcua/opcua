@@ -36,13 +36,9 @@
 // its error (uasc/secure_channel.go:562), so the answer the row demands
 // arrives as an error too. It deliberately does not score what a client
 // does with the Bad_NoSubscription; that is
-// ../reconnect/data_resumes_after_late_bad_no_subscription_test.go's. The
-// known-bug arm keys on an absence - no
-// answer within respond - because a parked request leaves nothing to
-// key on; a server that answers nothing at all would land there as
-// well, and the harness client's activated session is what shows the
-// server was answering before. The bound is not a timing assumption: a
-// Bad_NoSubscription is written by the request's own handler.
+// ../reconnect/data_resumes_after_late_bad_no_subscription_test.go's.
+// The bound is not a timing assumption: a Bad_NoSubscription is written
+// by the request's own handler.
 //
 // Reference stack read: open62541's Service_Publish
 // (src/server/ua_services_subscription.c) answers a Publish on a
@@ -61,10 +57,6 @@ import (
 )
 
 func TestPublishWithoutSubscriptionsAnswersBadNoSubscription(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "a Publish on a session without subscriptions is parked in the session's queue and never answered, so the client waits for a notification nothing can produce (https://github.com/gopcua/opcua/pull/934)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -86,14 +78,6 @@ func TestPublishWithoutSubscriptionsAnswersBadNoSubscription(t *testing.T) {
 	})
 
 	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s (the Publish was not answered within %v: %v)",
-			knownBug, respond, perr)
-	case answered && serviceResult == ua.StatusBadNoSubscription && knownBug != "":
-		t.Errorf("this now passes (the Publish was answered right away with " +
-			"Bad_NoSubscription) - delete the knownBug constant, every arm that " +
-			"reads it, and anything only those arms used, in the commit that " +
-			"fixed it")
 	case answered && serviceResult == ua.StatusBadNoSubscription:
 		t.Log("the Publish on a session without subscriptions was answered with Bad_NoSubscription")
 	case answered:
