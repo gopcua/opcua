@@ -11,7 +11,10 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -751,6 +754,13 @@ func newTestRequestChannel(t *testing.T) (*SecureChannel, *channelInstance, *net
 func readTestChunks(t *testing.T, s *SecureChannel, peer *net.TCPConn) []uint32 {
 	t.Helper()
 	require.NoError(t, s.c.Close())
+	return readPeerChunks(t, peer)
+}
+
+// readPeerChunks returns the sizes of the whole chunks on peer up to the end
+// of the stream, which must fall on a chunk boundary.
+func readPeerChunks(t *testing.T, peer *net.TCPConn) []uint32 {
+	t.Helper()
 	var sizes []uint32
 	for {
 		var header [8]byte
@@ -872,6 +882,80 @@ func TestSendAsyncFailureRemovesHandler(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSendAsyncPartialMessageClosesConnection checks that a request cut off
+// on the wire closes the connection, since the peer would read the next
+// request as the rest of it.
+func TestSendAsyncPartialMessageClosesConnection(t *testing.T) {
+	bigWrite := func(size int) *ua.WriteRequest {
+		return &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{
+			NodeID: ua.NewNumericNodeID(1, 1), AttributeID: ua.AttributeIDValue,
+			Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(make([]byte, size))},
+		}}}
+	}
+
+	// The write deadline expires while a chunk larger than the socket
+	// buffers is only partly written: the peer reads one byte, which proves
+	// the write has started, and then stops reading.
+	t.Run("deadline mid-chunk", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("on Windows the loopback write completes before the deadline expires, so the chunk is never cut off")
+		}
+		s, instance, peer := newTestRequestChannel(t)
+		require.NoError(t, s.c.SetWriteBuffer(4096))
+		require.NoError(t, peer.SetReadBuffer(4096))
+		instance.maxBodySize = 16 << 20
+
+		var wg sync.WaitGroup
+		// Closing the connection ends the peer's read if nothing was written.
+		defer func() { _ = s.c.Close(); wg.Wait() }()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(peer, first); err != nil {
+				return // the send failed before writing; the assertions below report it
+			}
+			_ = s.c.SetWriteDeadline(time.Now())
+		}()
+
+		// The request timeout stays far off, so only the expiry above ends the write.
+		response, err := s.sendAsyncWithTimeout(context.Background(), bigWrite(8<<20), 42, instance, nil, true, time.Minute)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Nil(t, response)
+		require.Empty(t, s.handlers)
+		require.ErrorIs(t, s.c.Close(), io.EOF, "the connection must already be closed")
+
+		wg.Wait()
+		written, err := io.ReadAll(peer)
+		require.NoError(t, err)
+		require.Less(t, 1+len(written), 8<<20, "the chunk must have been cut off")
+	})
+
+	// Setting the write deadline of the second chunk fails after the
+	// first chunk is on the wire.
+	t.Run("failure between chunks", func(t *testing.T) {
+		s, instance, peer := newTestRequestChannel(t)
+		errDeadline := errors.New("injected write deadline failure")
+		var set int
+		s.writeDeadline = func(d time.Time) error {
+			if !d.IsZero() {
+				set++
+				if set == 2 {
+					return errDeadline
+				}
+			}
+			return s.c.SetWriteDeadline(d)
+		}
+
+		response, err := s.sendAsyncWithTimeout(context.Background(), bigWrite(3*1024), 42, instance, nil, true, time.Second)
+		require.ErrorIs(t, err, errDeadline)
+		require.Nil(t, response)
+		require.Empty(t, s.handlers)
+		require.ErrorIs(t, s.c.Close(), io.EOF, "the connection must already be closed")
+		require.Len(t, readPeerChunks(t, peer), 1)
+	})
 }
 
 // TestSendAsyncCallerDeadlineBoundsAllChunks checks that every chunk's write
