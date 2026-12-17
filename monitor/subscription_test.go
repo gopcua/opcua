@@ -199,10 +199,12 @@ func TestMalformedMonitorWireResponseRecovers(t *testing.T) {
 				nodes[0].String(), nodes[1].String())
 			require.Error(t, err)
 			require.Nil(t, initial)
-			srv.SubscriptionService.Mu.Lock()
-			remaining := len(srv.SubscriptionService.Subs)
-			srv.SubscriptionService.Mu.Unlock()
-			require.Zero(t, remaining, "failed creation must release the server subscription")
+			// The server removes the subscription in the background.
+			require.Eventually(t, func() bool {
+				srv.SubscriptionService.Mu.Lock()
+				defer srv.SubscriptionService.Mu.Unlock()
+				return len(srv.SubscriptionService.Subs) == 0
+			}, 5*time.Second, 10*time.Millisecond, "failed creation must release the server subscription")
 			sub, err := m.ChanSubscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, ch)
 			require.NoError(t, err)
 			unsubscribed := false
