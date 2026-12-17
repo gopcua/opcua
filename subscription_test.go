@@ -2,6 +2,7 @@ package opcua
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/gopcua/opcua/ua"
@@ -155,6 +156,39 @@ func newSubscriptionWithItems(stub *stubClient, nodes ...*ua.NodeID) *Subscripti
 	return sub
 }
 
+// TestSubscriptionDeleteRejectsWrongResults guards the DeleteSubscriptions
+// answer against a server that returns a different number of results than the
+// request had subscription ids. OPC 10000-4 5.14.8.2 sizes and orders the
+// results like the request's subscriptionIds, so a mismatched answer is
+// malformed and has to come back as an error rather than as a panic on the
+// caller's goroutine.
+func TestSubscriptionDeleteRejectsWrongResults(t *testing.T) {
+	newSub := func(res *ua.DeleteSubscriptionsResponse) *Subscription {
+		return &Subscription{SubscriptionID: 1, c: &stubClient{send: func(req ua.Request, h func(ua.Response) error) error {
+			return h(res)
+		}}}
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		sub := newSub(&ua.DeleteSubscriptionsResponse{ResponseHeader: &ua.ResponseHeader{}})
+
+		err := sub.delete(context.Background())
+
+		require.Equal(t, ua.StatusBadUnknownResponse, err)
+	})
+
+	t.Run("longer than the ids", func(t *testing.T) {
+		sub := newSub(&ua.DeleteSubscriptionsResponse{
+			ResponseHeader: &ua.ResponseHeader{},
+			Results:        []ua.StatusCode{ua.StatusOK, ua.StatusOK},
+		})
+
+		err := sub.delete(context.Background())
+
+		require.Equal(t, ua.StatusBadUnknownResponse, err)
+	})
+}
+
 // TestRecreateMonitoredItems covers #886.
 //
 // Part 4, 5.13.2 makes the status of a MonitoredItemCreateResult an operation
@@ -216,7 +250,7 @@ func TestRecreateMonitoredItems(t *testing.T) {
 		}}
 		sub := newSubscriptionWithItems(stub, gone, alive)
 
-		require.Error(t, sub.recreate_monitoredItems(context.Background()))
+		require.True(t, errors.Is(sub.recreate_monitoredItems(context.Background()), ua.StatusBadUnknownResponse))
 		require.Len(t, sub.items, 2)
 	})
 }
