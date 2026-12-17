@@ -22,14 +22,15 @@ a failure.
 A reference stack here means another stack's codec, not its client. Three
 have been read. open62541's `ua_types_encoding_binary.c` and
 UA-.NETStandard's `BinaryEncoder.cs` cover the encode side; the functions
-read, and the line numbers, are named in the header of
-`nil_builtin_encodes_as_its_null_value_test.go`. The three Variant rows
-also read the decode side - open62541's same file, UA-.NETStandard's
+read, and the line numbers, are named in the headers of
+`nil_builtin_encodes_as_its_null_value_test.go` and
+`variant_encodes_the_elements_of_a_bytestring_array_test.go`. The three
+decode-side Variant rows read open62541's same file, UA-.NETStandard's
 `BinaryDecoder.cs` and `MatrixOf.cs`, and Eclipse Milo's
 `OpcUaBinaryDecoder.java` - and each of those rows names the functions
 and lines in its own header.
 
-Milo is read by the Variant rows, and by
+Milo is read by the decode-side Variant rows, and by
 `datetime_out_of_range_saturates_test.go`, whose decode-side question its
 `decodeDateTime` answers directly. What Milo does differs by row, as the
 rows' headers say: on

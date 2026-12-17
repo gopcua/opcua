@@ -1034,3 +1034,18 @@ func TestSecurityFromEndpointUsernameTokenPolicySelection(t *testing.T) {
 		})
 	}
 }
+
+func TestBufferOptionsDoNotChangeDefaultClientACK(t *testing.T) {
+	want := *uacp.DefaultClientACK
+
+	_, err := NewClient("opc.tcp://127.0.0.1:4840",
+		MaxMessageSize(5),
+		MaxChunkCount(6),
+		ReceiveBufferSize(7),
+		SendBufferSize(8),
+	)
+	require.NoError(t, err)
+
+	require.Equal(t, want, *uacp.DefaultClientACK)
+	require.Equal(t, &want, DefaultDialer().ClientACK)
+}

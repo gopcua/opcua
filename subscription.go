@@ -98,17 +98,21 @@ func (s *Subscription) delete(ctx context.Context) error {
 		return safeAssign(v, &res)
 	})
 
-	switch {
-	case err != nil:
+	if err != nil {
 		return err
-	case res.Results[0] == ua.StatusOK:
+	}
+	// Part 4, 5.14.8.2: the size and order of the results match
+	// the subscriptionIds in the request.
+	if err := checkResultCount(len(res.Results), 1); err != nil {
+		return err
+	}
+	if res.Results[0] == ua.StatusOK {
 		s.itemsMu.Lock()
 		s.items = make(map[uint32]*monitoredItem)
 		s.itemsMu.Unlock()
 		return nil
-	default:
-		return res.Results[0]
 	}
+	return res.Results[0]
 }
 
 func (s *Subscription) ModifySubscription(ctx context.Context, params SubscriptionParameters) (*ua.ModifySubscriptionResponse, error) {
@@ -133,14 +137,16 @@ func (s *Subscription) ModifySubscription(ctx context.Context, params Subscripti
 		return nil, err
 	}
 
-	// update subscription parameters
+	// Update the parameters and the revised parameters under the same
+	// lock: a reader that takes paramsMu must see the pair from one
+	// server response, and both readers take it — publishTimeout here,
+	// publishPaceInterval from the publish goroutine.
 	s.paramsMu.Lock()
 	s.params = &params
-	s.paramsMu.Unlock()
-	// update revised subscription parameters
 	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval) * time.Millisecond
 	s.RevisedLifetimeCount = res.RevisedLifetimeCount
 	s.RevisedMaxKeepAliveCount = res.RevisedMaxKeepAliveCount
+	s.paramsMu.Unlock()
 
 	return res, nil
 }
@@ -162,6 +168,12 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 	})
 
 	if err != nil {
+		return nil, err
+	}
+
+	// Part 4, 5.13.2.2: the size and order of the results match the size
+	// and order of itemsToCreate.
+	if err := checkResultCount(len(res.Results), len(items)); err != nil {
 		return nil, err
 	}
 
@@ -238,6 +250,12 @@ func (s *Subscription) ModifyMonitoredItems(ctx context.Context, ts ua.Timestamp
 		return safeAssign(v, &res)
 	})
 	if err != nil {
+		return nil, err
+	}
+
+	// Part 4, 5.13.4.2: the size and order of the results match the size
+	// and order of itemsToModify.
+	if err := checkResultCount(len(res.Results), len(items)); err != nil {
 		return nil, err
 	}
 
@@ -318,7 +336,11 @@ func (s *Subscription) SetTriggering(ctx context.Context, triggeringItemID uint3
 }
 
 func (s *Subscription) publishTimeout() time.Duration {
+	// The revised fields change under paramsMu in ModifySubscription; take
+	// the lock to read a pair from one server response.
+	s.paramsMu.Lock()
 	timeout := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval // expected keepalive interval
+	s.paramsMu.Unlock()
 	if timeout > uasc.MaxTimeout {
 		return uasc.MaxTimeout
 	}
@@ -494,8 +516,11 @@ func (s *Subscription) recreate_monitoredItems(ctx context.Context) error {
 
 		// Part 4, 5.13.2.2: the size and order of the results match the size
 		// and order of itemsToCreate.
-		if len(res.Results) != len(items) {
-			return errors.Errorf("sub %d: got %d results for %d monitored items", s.SubscriptionID, len(res.Results), len(items))
+		if err := checkResultCount(len(res.Results), len(items)); err != nil {
+			// wrap the status to keep the subscription id and the counts
+			// in the recreate diagnostics.
+			return errors.Errorf("sub %d: got %d results for %d monitored items: %w",
+				s.SubscriptionID, len(res.Results), len(items), err)
 		}
 
 		for i, item := range items {
