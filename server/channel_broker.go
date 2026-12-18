@@ -108,7 +108,10 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		// sc.Close does nothing on a channel that was never opened, so close
+		// the connection too, or the client waits for its own timeout.
 		sc.Close()
+		conn.Close()
 		return io.EOF
 	}
 	c.s[secureChannelID] = sc
