@@ -6,6 +6,7 @@ package ua
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"slices"
 	"testing"
@@ -72,7 +73,7 @@ func TestExtensionObjectUnknownType(t *testing.T) {
 				EncodingMask: ExtensionObjectBinary,
 				TypeID:       typeID,
 				body:         string(body),
-				hasBody:      true,
+				bodyKind:     keptBody,
 			},
 			Bytes: bytes,
 		},
@@ -94,7 +95,7 @@ func TestExtensionObjectUnknownType(t *testing.T) {
 	})
 
 	t.Run("decoded value has no body", func(t *testing.T) {
-		e := &ExtensionObject{body: string(body), hasBody: true}
+		e := &ExtensionObject{body: string(body), bodyKind: keptBody}
 		b, err := NewExtensionObject(&AnonymousIdentityToken{PolicyID: "anonymous"}).Encode()
 		require.NoError(t, err)
 		_, err = e.Decode(b)
@@ -169,13 +170,15 @@ func TestExtensionObjectDecodeReset(t *testing.T) {
 		{name: "empty-object", wire: []byte{0, 0, ExtensionObjectEmpty}},
 		{name: "null-body", wire: []byte{1, 2, 0x60, 0xea, ExtensionObjectBinary, 0xff, 0xff, 0xff, 0xff}},
 		{name: "empty-unknown-body", wire: unknownExtensionObjectBytes(nil), raw: []byte{}},
-		{name: "empty-known-body", wire: []byte{1, 0, 0x41, 1, ExtensionObjectBinary, 0, 0, 0, 0}},
+		{name: "empty-known-body", wire: []byte{1, 0, 0x41, 1, ExtensionObjectBinary, 0, 0, 0, 0}, raw: []byte{}},
 		{name: "unknown", wire: unknownExtensionObjectBytes([]byte{7}), raw: []byte{7}},
 		{name: "known", wire: knownWire, value: known.Value},
 		{name: "xml", wire: xmlWire, value: &xml},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, previous := range [][]byte{knownWire, unknownExtensionObjectBytes([]byte{1, 2})} {
+			nullWire := []byte{1, 2, 0x60, 0xea, ExtensionObjectBinary, 0xff, 0xff, 0xff, 0xff}
+			emptyXMLWire := []byte{1, 2, 0x60, 0xea, ExtensionObjectXML, 0, 0, 0, 0}
+			for _, previous := range [][]byte{knownWire, unknownExtensionObjectBytes([]byte{1, 2}), nullWire, emptyXMLWire} {
 				var e ExtensionObject
 				_, err := e.Decode(previous)
 				require.NoError(t, err)
@@ -184,6 +187,9 @@ func TestExtensionObjectDecodeReset(t *testing.T) {
 				require.Equal(t, len(tc.wire), n)
 				require.Equal(t, tc.value, e.Value)
 				require.Equal(t, tc.raw, e.Body())
+				got, err := e.Encode()
+				require.NoError(t, err)
+				require.Equal(t, tc.wire, got)
 			}
 		})
 	}
@@ -192,7 +198,7 @@ func TestExtensionObjectDecodeReset(t *testing.T) {
 func TestExtensionObjectBodyErrors(t *testing.T) {
 	wire := unknownExtensionObjectBytes([]byte{1, 2, 3})
 	for n := 0; n < len(wire); n++ {
-		e := ExtensionObject{Value: &AnonymousIdentityToken{}, body: "\x09", hasBody: true}
+		e := ExtensionObject{Value: &AnonymousIdentityToken{}, body: "\x09", bodyKind: keptBody}
 		_, err := e.Decode(wire[:n])
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "prefix length %d", n)
 		require.Nil(t, e.Value)
@@ -216,7 +222,7 @@ func TestExtensionObjectDecodedValuePreferred(t *testing.T) {
 		e := NewExtensionObject(value)
 		want, err := e.Encode()
 		require.NoError(t, err)
-		e.body, e.hasBody = "\xff", true
+		e.body, e.bodyKind = "\xff", keptBody
 		e.UpdateMask()
 		got, err := e.Encode()
 		require.NoError(t, err)
@@ -230,19 +236,106 @@ func TestExtensionObjectDecodedValuePreferred(t *testing.T) {
 	}
 }
 
-// emptyValueStruct has no fields, so it encodes to an empty body.
-type emptyValueStruct struct{}
+// emptyStruct has no fields, so its value encodes to an empty body.
+type emptyStruct struct{}
 
-// TestExtensionObjectEmptyBodyOfValueRegisteredType decodes an empty body of
-// a type registered by value rather than by pointer. Deciding whether to keep
-// the empty body must not instantiate the type, which panics for a value.
-func TestExtensionObjectEmptyBodyOfValueRegisteredType(t *testing.T) {
-	RegisterExtensionObject(NewFourByteNodeID(2, 60002), emptyValueStruct{})
-	wire := []byte{0x01, 0x02, 0x62, 0xea, ExtensionObjectBinary, 0, 0, 0, 0}
-	var e ExtensionObject
-	n, err := e.Decode(wire)
+func init() {
+	RegisterExtensionObject(NewFourByteNodeID(2, 60002), new(emptyStruct))
+}
+
+// TestExtensionObjectDecodesToWhatEncodes decodes the bodies an extension
+// object can carry, for a type that is not registered, a registered type
+// with fields and a registered type without fields. Each either fails to
+// decode or encodes to the bytes it was decoded from.
+func TestExtensionObjectDecodesToWhatEncodes(t *testing.T) {
+	unknown := []byte{1, 2, 0x60, 0xea}
+	withFields := []byte{1, 0, 0x41, 1} // AnonymousIdentityToken
+	noFields := []byte{1, 2, 0x62, 0xea}
+	token, err := Encode(&AnonymousIdentityToken{PolicyID: "anonymous"})
 	require.NoError(t, err)
-	require.Equal(t, len(wire), n)
-	require.Nil(t, e.Value)
+	xml, err := Encode(XMLElement("<vendor/>"))
+	require.NoError(t, err)
+
+	wire := func(typeID []byte, mask byte, body []byte) []byte {
+		b := append(slices.Clone(typeID), mask)
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(body)))
+		return append(b, body...)
+	}
+	// withLength is a packet whose Length says length and that has no body.
+	withLength := func(typeID []byte, mask byte, length uint32) []byte {
+		return binary.LittleEndian.AppendUint32(append(slices.Clone(typeID), mask), length)
+	}
+
+	type tc struct {
+		name    string
+		wire    []byte
+		wantErr error
+	}
+	var cases []tc
+	for _, typ := range []struct {
+		name string
+		id   []byte
+	}{{"unknown", unknown}, {"with-fields", withFields}, {"no-fields", noFields}} {
+		for _, mask := range []byte{ExtensionObjectBinary, ExtensionObjectXML} {
+			cases = append(cases,
+				tc{name: fmt.Sprintf("%s/mask-%d/empty", typ.name, mask), wire: wire(typ.id, mask, []byte{})},
+				tc{name: fmt.Sprintf("%s/mask-%d/null", typ.name, mask), wire: withLength(typ.id, mask, 0xffffffff)},
+			)
+		}
+		cases = append(cases, tc{name: typ.name + "/xml", wire: wire(typ.id, ExtensionObjectXML, xml)})
+	}
+	cases = append(cases,
+		tc{name: "unknown/body", wire: wire(unknown, ExtensionObjectBinary, []byte{7})},
+		tc{name: "with-fields/body", wire: wire(withFields, ExtensionObjectBinary, token)},
+		tc{name: "with-fields/truncated", wire: wire(withFields, ExtensionObjectBinary, []byte{1, 0, 0, 0}), wantErr: io.ErrUnexpectedEOF},
+		tc{name: "mask-3", wire: wire(unknown, 3, []byte{}), wantErr: StatusBadDecodingError},
+		tc{name: "mask-255", wire: withLength(withFields, 255, 0xffffffff), wantErr: StatusBadDecodingError},
+		tc{name: "length--2", wire: withLength(withFields, ExtensionObjectBinary, 0xfffffffe), wantErr: io.ErrUnexpectedEOF},
+		tc{name: "length-beyond-the-packet", wire: withLength(unknown, ExtensionObjectBinary, 0x7fffffff), wantErr: io.ErrUnexpectedEOF},
+	)
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var e ExtensionObject
+			n, err := e.Decode(c.wire)
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, len(c.wire), n)
+			got, err := e.Encode()
+			require.NoError(t, err)
+			require.Equal(t, c.wire, got)
+
+			e.UpdateMask()
+			got, err = e.Encode()
+			require.NoError(t, err)
+			require.Equal(t, c.wire, got, "after UpdateMask")
+
+			// The same object inside a Variant.
+			variant, err := Encode(MustVariant(&e))
+			require.NoError(t, err)
+			var v Variant
+			_, err = Decode(variant, &v)
+			require.NoError(t, err)
+			got, err = Encode(&v)
+			require.NoError(t, err)
+			require.Equal(t, variant, got, "in a Variant")
+		})
+	}
+}
+
+func TestExtensionObjectEmptyBodyOfTypeWithoutFields(t *testing.T) {
+	var e ExtensionObject
+	_, err := e.Decode([]byte{1, 2, 0x62, 0xea, ExtensionObjectBinary, 0, 0, 0, 0})
+	require.NoError(t, err)
+	require.Equal(t, &emptyStruct{}, e.Value)
 	require.Nil(t, e.Body())
+}
+
+func TestExtensionObjectWithoutValueDoesNotEncode(t *testing.T) {
+	e := &ExtensionObject{TypeID: NewFourByteExpandedNodeID(0, 321), EncodingMask: ExtensionObjectBinary}
+	_, err := e.Encode()
+	require.Error(t, err)
 }

@@ -140,6 +140,12 @@ func TestUpdateReadResponseStatus(t *testing.T) {
 			value: decode([]byte{1, 2, 0x60, 0xea, 1, 0, 0, 0, 0}, nil),
 		},
 		{
+			// AnonymousIdentityToken (i=321) has fields, so its empty body
+			// is kept undecoded and the server's status stays.
+			name:  "empty-body-of-registered-type",
+			value: decode([]byte{1, 0, 0x41, 1, 1, 0, 0, 0, 0}, nil),
+		},
+		{
 			name:    "null-binary-body",
 			value:   decode([]byte{1, 2, 0x60, 0xea, 1, 0xff, 0xff, 0xff, 0xff}, nil),
 			unknown: true,

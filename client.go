@@ -1324,8 +1324,8 @@ func (c *Client) Read(ctx context.Context, req *ua.ReadRequest) (*ua.ReadRespons
 
 // updateReadResponseStatus sets StatusBadDataTypeIDUnknown on an extension
 // object that the client could not decode: the server sent it with its own
-// status, since it knows the type. When the body of an unregistered type was
-// kept, the server's status stays, and the caller can decode Body() itself.
+// status, since it knows the type. When Decode kept the body, the server's
+// status stays, and the caller can decode Body() itself.
 func updateReadResponseStatus(res *ua.ReadResponse) {
 	for _, dv := range res.Results {
 		if dv.Value == nil {

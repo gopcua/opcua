@@ -54,31 +54,32 @@ func (r *TypeRegistry) New(id *NodeID) interface{} {
 	return reflect.New(typ.Elem()).Interface()
 }
 
-// has reports whether a type is registered under id.
-func (r *TypeRegistry) has(id *NodeID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, ok := r.types[id.String()]
-	return ok
-}
-
-// Lookup returns the id of the type of v or nil if
-// the type is not registered.
+// Lookup returns the id of the type of v or nil if the type is not
+// registered. Types are registered as pointers, so a value has the id
+// registered for its pointer type.
 //
 // If the type was registered multiple times the first
 // registered id for this type is returned.
 func (r *TypeRegistry) Lookup(v interface{}) *NodeID {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if id, ok := r.ids[reflect.TypeOf(v)]; ok {
+	typ := reflect.TypeOf(v)
+	if id, ok := r.ids[typ]; ok {
 		return MustParseNodeID(id)
+	}
+	if typ != nil && typ.Kind() != reflect.Pointer {
+		if id, ok := r.ids[reflect.PointerTo(typ)]; ok {
+			return MustParseNodeID(id)
+		}
 	}
 	return nil
 }
 
-// Register adds a new type to the registry.
+// Register adds a new type to the registry. v must be a pointer to the type,
+// such as new(T), so that New can return a value to decode into.
 //
-// If the id is already registered as a different type the function returns an error.
+// If v is not a pointer, is a pointer to a pointer, or the id is already
+// registered as a different type, the function returns an error.
 //
 // Register panics if id is nil.
 func (r *TypeRegistry) Register(id *NodeID, v interface{}) error {
@@ -86,10 +87,14 @@ func (r *TypeRegistry) Register(id *NodeID, v interface{}) error {
 		panic("opcua: missing id in call to TypeRegistry.Register")
 	}
 
+	typ := reflect.TypeOf(v)
+	if typ == nil || typ.Kind() != reflect.Pointer || typ.Elem().Kind() == reflect.Pointer {
+		return errors.Errorf("%s: register a pointer such as new(T), not %v", id, typ)
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	typ := reflect.TypeOf(v)
 	ids := id.String()
 
 	if cur := r.types[ids]; cur != nil && cur != typ {

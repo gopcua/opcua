@@ -13,8 +13,9 @@ import (
 // svcreg contains all known service request/response objects.
 var svcreg = NewTypeRegistry()
 
-// RegisterService registers a new service object type.
-// It panics if the type or the id is already registered.
+// RegisterService registers a new service object type. v must be a pointer
+// to the type, such as new(T). It panics if v is not, or if the id is already
+// registered as a different type.
 func RegisterService(typeID uint16, v interface{}) {
 	if err := svcreg.Register(NewFourByteNodeID(0, typeID), v); err != nil {
 		panic("Service " + err.Error())
