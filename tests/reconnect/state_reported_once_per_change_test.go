@@ -20,6 +20,10 @@
 // the drop was noticed.
 //
 // No other stack was read for this row.
+//
+// gopcua passes it since this row's change: until it, setState reported
+// every call, and this row measured Reconnecting and Closed twice each on
+// main.
 
 package reconnect
 
