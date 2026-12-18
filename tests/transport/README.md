@@ -4,11 +4,12 @@ The shared contract for these suites is in `../README.md`; this file holds
 only what is specific to the transport package.
 
 A row here drives **gopcua's transport dial** — `uacp.Dialer.Dial`
-(uacp/conn.go:69) — against a **scripted silent peer**: a plain TCP peer
+(uacp/conn.go:108) — against a **scripted silent peer**: a plain TCP peer
 built on `net`, not gopcua's uacp server. The peer accepts one connection,
 reads and records that a HEL message header arrived, and never answers.
 The rows score what `Dial` does while the peer withholds its Acknowledge,
-and which address of a name it dials; gopcua's uacp server would answer,
+which address of a name it dials, and what it does with the addresses or
+the error a caller's `PreResolver` returns; gopcua's uacp server would answer,
 and the silence is the stimulus, so a scripted peer is what the behaviours
 need. The fixture is small and lives in `harness.go` and in
 `../internal/scriptedpeer`, the peer core it shares with the
@@ -21,13 +22,12 @@ and not a row. `refused_windows.go` and
 `refused` helper the address row's setup probe reads (a refused dial on
 Windows is Winsock's WSAECONNREFUSED, not `syscall.ECONNREFUSED`), and a
 build constraint applies to a whole file, so the helper cannot live with
-the fixture. The shared contract's placement rule moved the fixture's `port` helper when
-the address row's body landed and called it, so `port` lives with
-`dial_reaches_a_host_name_on_its_next_address_test.go`, not in `harness.go`.
+the fixture. The `port` and `readHeader` helpers and the `dialPreResolved` dial live in
+`harness.go`, because more than one row calls them.
 
 ## Why no OPC UA clause binds these behaviours
 
-The nearest clause for all three rows is OPC 10000-6 §7.1.3, which
+The nearest clause for every row here is OPC 10000-6 §7.1.3, which
 describes the handshake the rows interrupt. What it says is descriptive:
 it fixes the order — the client's Hello, the server's Acknowledge, the
 OpenSecureChannel after — and it says a client may be handed a domain
@@ -37,8 +37,9 @@ to. So each row says plainly that no OPC UA clause binds its behaviour,
 and names the Go contract it scores instead: `context.Context`'s
 cancellation and deadline for the two handshake rows, `net.Dialer`'s
 documented behaviour of trying each address a name resolves to for the
-address row. The Go doc line is quoted verbatim in the row's header, from
-`go env GOROOT`.
+address row, and the `uacp.PreResolver` doc comment for the two
+pre-resolver rows. The Go doc line is quoted verbatim in the row's header,
+from `go env GOROOT`.
 
 ## The package's machinery
 
@@ -47,9 +48,9 @@ address row. The Go doc line is quoted verbatim in the row's header, from
   and the address row give the call one (`unblock` in `harness.go`) and
   score the return, not the block. The bound is not a timing assumption: a library that honours
   the context unblocks at once — the deadline path sets the connection's
-  read deadline from the context (uacp/conn.go:259-260), the cancellation
+  read deadline from the context (uacp/conn.go:364-365), the cancellation
   path sets a past one through `context.AfterFunc`
-  (uacp/conn.go:235-238), and a teardown close ends the read with
+  (uacp/conn.go:340-343), and a teardown close ends the read with
   `io.EOF` — so the bound exists to let such a
   library finish, not to wait out a broken one. It also bounds the setup
   checks' waits for the HEL, except where a row's header passes a
@@ -68,7 +69,7 @@ address row. The Go doc line is quoted verbatim in the row's header, from
   order, and why it declines on a single address. The row listens only on the **last**
   address and dials `opc.tcp://localhost:<port>`; the HEL arrives there
   because `Dialer.Dial` hands the host name to `net.Dialer`
-  (uacp/conn.go:87), which tries each address in order. The row
+  (uacp/conn.go:150), which tries each address in order. The row
   **declines** when `localhost` does not
   resolve, when it resolves to a single address — there is no next
   address, so the behaviour cannot be constructed — when the peer cannot
@@ -92,10 +93,10 @@ reaches main ahead of a suite, the deletion lands in the change that
 rebases the suite onto it.
 Honouring the context's cancellation in `Handshake` — `context.AfterFunc`
 sets a past deadline on the connection when the context ends
-(uacp/conn.go:235-238) — closed
+(uacp/conn.go:340-343) — closed
 `handshake_gives_up_when_its_context_is_cancelled_test.go`, and handing
 the endpoint's host name to `net.Dialer` in `Dialer.Dial`
-(uacp/conn.go:87) closed
+(uacp/conn.go:150) closed
 `dial_reaches_a_host_name_on_its_next_address_test.go` — though the
 address row scores the outcome, which is a HEL at a listener on the last
 address after the first refused. With the two addresses `localhost`

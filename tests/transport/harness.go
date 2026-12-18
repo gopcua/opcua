@@ -77,6 +77,22 @@ func dial(ctx context.Context, endpoint string) <-chan dialOutcome {
 	return out
 }
 
+// dialPreResolved is dial with the caller's pre-resolver set on the
+// uacp.Dialer, and the library's defaults otherwise. The two pre-resolver
+// rows call it.
+func dialPreResolved(ctx context.Context, endpoint string, pr uacp.PreResolver) <-chan dialOutcome {
+	out := make(chan dialOutcome, 1)
+	go func() {
+		conn, err := (&uacp.Dialer{PreResolver: pr}).Dial(ctx, endpoint)
+		o := dialOutcome{err: err, returned: time.Now()}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		out <- o
+	}()
+	return out
+}
+
 // silentPeer is the scripted silent peer. It accepts one connection,
 // reads the message header off it, and never writes anything.
 type silentPeer struct {
@@ -172,7 +188,7 @@ func awaitOutcome(
 // awaitHello is the setup check the handshake rows share: it waits up to
 // `within` for the peer to read a HEL message header off the connection
 // Dial opened, which proves the stimulus - a Dial blocked in Receive
-// (uacp/conn.go:267) - has been reached before the row cancels its
+// (uacp/conn.go:372) - has been reached before the row cancels its
 // context or its deadline passes. It returns "", false once the HEL has
 // been read. A HEL that lands with the timer is caught by the
 // fallback's re-read of the peer's recorded header, not blamed on
@@ -220,4 +236,20 @@ func (p *silentPeer) awaitHello(within time.Duration) (string, bool) {
 			"message header within %v", within), false
 	}
 	return fmt.Sprintf("the peer read message header %q, not HELF", p.header), true
+}
+
+// port is the port the peer listens on, split from its listener's address,
+// so a row's probe and dial use the peer's own port without re-deriving it
+// from addr.
+func (p *silentPeer) port() string {
+	_, port, _ := net.SplitHostPort(p.listener.Addr().String())
+	return port
+}
+
+// readHeader returns the message header the peer read off the connection
+// it accepted, or "" if it has read none yet.
+func (p *silentPeer) readHeader() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.header
 }

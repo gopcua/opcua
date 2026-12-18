@@ -629,6 +629,15 @@ func DialTimeout(d time.Duration) Option {
 	}
 }
 
+// PreResolver sets a resolver that translates the endpoint's host name to IP
+// addresses before DNS is used. See uacp.PreResolver.
+func PreResolver(pr uacp.PreResolver) Option {
+	return func(cfg *Config) error {
+		cfg.dialer.PreResolver = pr
+		return nil
+	}
+}
+
 // MaxMessageSize sets the maximum message size for the UACP handshake.
 func MaxMessageSize(n uint32) Option {
 	return func(cfg *Config) error {

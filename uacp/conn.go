@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,21 @@ func nextid() uint32 {
 	return atomic.AddUint32(&connid, 1)
 }
 
+// PreResolver translates an endpoint's host name to IP addresses before the
+// dialer falls back to DNS, for hosts that DNS cannot resolve.
+//
+// LookupIPAddr returns the addresses to dial, in order, or nil and a nil
+// error for a host it does not know, which leaves the host to DNS. An error
+// fails the dial, and DNS is not tried. The dialer does not call it for
+// hosts that are IP addresses.
+//
+// LookupIPAddr must honour ctx, which carries the dial timeout, and must be
+// safe for concurrent use: a client calls it on every dial, including
+// reconnects.
+type PreResolver interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
 // Dialer establishes a connection to an endpoint.
 type Dialer struct {
 	// Dialer establishes the TCP connection. Defaults to net.Dialer.
@@ -83,6 +99,10 @@ type Dialer struct {
 	// ClientACK defines the connection parameters requested by the client.
 	// Defaults to DefaultClientACK.
 	ClientACK *Acknowledge
+
+	// PreResolver, if set, translates the endpoint's host name to IP
+	// addresses before DNS is used.
+	PreResolver PreResolver
 }
 
 func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
@@ -103,7 +123,7 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 		dl = &net.Dialer{}
 	}
 
-	c, err := dl.DialContext(ctx, "tcp", raddr.Host)
+	c, err := d.dialTCP(ctx, dl, raddr.Hostname(), raddr.Port())
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +141,38 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+// dialTCP dials host:port. If a PreResolver knows the host, it dials the
+// addresses it returns, in order, until one answers.
+func (d *Dialer) dialTCP(ctx context.Context, dl *net.Dialer, host, port string) (net.Conn, error) {
+	if _, err := netip.ParseAddr(host); d.PreResolver == nil || err == nil {
+		return dl.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	}
+
+	// The dial timeout covers the lookup and every address tried after it.
+	if dl.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dl.Timeout)
+		defer cancel()
+	}
+
+	addrs, err := d.PreResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, errors.Errorf("pre-resolver failed for %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return dl.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	}
+
+	for _, a := range addrs {
+		var c net.Conn
+		c, err = dl.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port))
+		if err == nil {
+			return c, nil
+		}
+	}
+	return nil, err
 }
 
 // Dial uses the default dialer to establish a connection to the endpoint

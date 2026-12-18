@@ -15,7 +15,7 @@
 // the host resolves to multiple IP addresses, Dial will try each IP
 // address in order until one succeeds." (go/src/net/dial.go:438-439).
 // gopcua passes this row: Dialer.Dial hands the endpoint's host name to
-// net.Dialer (uacp/conn.go:87), which tries each address in order, so a
+// net.Dialer (uacp/conn.go:150), which tries each address in order, so a
 // host name whose first address refuses is still tried on its next one.
 //
 // Neighbouring rows:
@@ -88,25 +88,6 @@ import (
 	"testing"
 	"time"
 )
-
-// port is the port the address row's peer listens on, split from its
-// listener's address, so the row's probe of the first address and its
-// localhost dial use the peer's own port without re-deriving it from
-// addr. It is a helper one row calls, so it lives with that row
-// (../README.md's placement rule).
-func (p *silentPeer) port() string {
-	_, port, _ := net.SplitHostPort(p.listener.Addr().String())
-	return port
-}
-
-// readHeader returns the message header the peer read off the connection
-// it accepted, or "" if it has read none yet. It is a helper one row
-// calls, so it lives with that row (../README.md's placement rule).
-func (p *silentPeer) readHeader() string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.header
-}
 
 func TestDialReachesAHostNameOnItsNextAddress(t *testing.T) {
 	// The row resolves the name itself, on a zero-valued net.Resolver, as

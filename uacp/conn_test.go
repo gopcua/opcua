@@ -6,6 +6,7 @@ package uacp
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -197,6 +198,71 @@ func TestDialTriesEveryAddressOfAName(t *testing.T) {
 	defer c.Close()
 	require.Equal(t, "127.0.0.1", c.RemoteAddr().(*net.TCPAddr).IP.String())
 	require.NoError(t, <-accepted)
+}
+
+type preResolverFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+func (f preResolverFunc) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return f(ctx, host)
+}
+
+// dialWithPreResolver dials endpoint with pr set and checks that the dial
+// reaches the listener on 127.0.0.1.
+func dialWithPreResolver(t *testing.T, endpoint string, pr PreResolver) {
+	t.Helper()
+	ln, err := Listen(context.Background(), "opc.tcp://127.0.0.1:0", nil)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	accepted := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept(ctx)
+		if err == nil {
+			c.Close()
+		}
+		accepted <- err
+	}()
+
+	d := &Dialer{PreResolver: pr}
+	c, err := d.Dial(ctx, endpoint+":"+port)
+	require.NoError(t, err)
+	defer c.Close()
+	require.Equal(t, "127.0.0.1", c.RemoteAddr().(*net.TCPAddr).IP.String())
+	require.NoError(t, <-accepted)
+}
+
+func TestDialTriesEveryAddressThePreResolverReturns(t *testing.T) {
+	dialWithPreResolver(t, "opc.tcp://plc", preResolverFunc(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		require.Equal(t, "plc", host)
+		return []net.IPAddr{{IP: net.IPv6loopback}, {IP: net.IPv4(127, 0, 0, 1)}}, nil
+	}))
+}
+
+func TestDialUsesDNSWhenThePreResolverDoesNotKnowTheHost(t *testing.T) {
+	dialWithPreResolver(t, "opc.tcp://localhost", preResolverFunc(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return nil, nil
+	}))
+}
+
+func TestDialDoesNotAskThePreResolverForAnIPAddress(t *testing.T) {
+	dialWithPreResolver(t, "opc.tcp://127.0.0.1", preResolverFunc(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return nil, fmt.Errorf("asked for %s", host)
+	}))
+}
+
+func TestDialFailsWhenThePreResolverFails(t *testing.T) {
+	errLookup := errors.New("lookup failed")
+	d := &Dialer{PreResolver: preResolverFunc(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return nil, errLookup
+	})}
+	_, err := d.Dial(context.Background(), "opc.tcp://localhost:4840")
+	require.ErrorIs(t, err, errLookup)
 }
 
 // readUACPRaw reads one UACP message from c and returns it with the header.
