@@ -179,6 +179,30 @@ func TestVariant(t *testing.T) {
 			},
 		},
 		{
+			Name:   "ByteString array",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03, 0x04}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x02, 0x00, 0x00, 0x00,
+				0x03, 0x04,
+			},
+		},
+		{
+			Name:   "ByteString array with different lengths",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x01, 0x00, 0x00, 0x00,
+				0x03,
+			},
+		},
+		{
 			Name:   "XMLElement",
 			Struct: MustVariant(XMLElement("abc")),
 			Bytes: []byte{
@@ -476,6 +500,62 @@ func TestVariant(t *testing.T) {
 			},
 		},
 		{
+			Name:   "[]ByteString",
+			Struct: MustVariant([][]byte{{0xca, 0xfe}, {0xaf, 0xfe}}),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x02, 0x00, 0x00, 0x00, 0xca, 0xfe,
+				0x02, 0x00, 0x00, 0x00, 0xaf, 0xfe,
+			},
+		},
+		{
+			Name:   "[]ByteString empty",
+			Struct: MustVariant([][]byte{}),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x00, 0x00, 0x00, 0x00,
+			},
+		},
+		{
+			Name:   "[]ByteString(nil)",
+			Struct: MustVariant([][]byte(nil)),
+			Bytes: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0xff, 0xff, 0xff, 0xff,
+			},
+		},
+		{
+			Name: "[2][2]ByteString",
+			Struct: MustVariant([][][]byte{
+				{{0xca}, {0xfe}},
+				{{0xaf}, {0xbe}},
+			}),
+			Bytes: []byte{
+				// variant encoding mask
+				0xcf,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 0xca,
+				0x01, 0x00, 0x00, 0x00, 0xfe,
+				0x01, 0x00, 0x00, 0x00, 0xaf,
+				0x01, 0x00, 0x00, 0x00, 0xbe,
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+		},
+		{
 			Name:   "[]string(nil)",
 			Struct: MustVariant([]string(nil)),
 			Bytes: []byte{
@@ -487,6 +567,81 @@ func TestVariant(t *testing.T) {
 		},
 	}
 	RunCodecTest(t, cases)
+}
+
+// TestVariantByteStringArrayRoundTrip decodes the literal bytes of a
+// Variant holding an array of ByteStrings and requires Encode to return
+// the same bytes.
+func TestVariantByteStringArrayRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		b    []byte
+	}{
+		{
+			name: "elements of different lengths",
+			b: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+			},
+		},
+		{
+			name: "null element",
+			b: []byte{
+				// variant encoding mask
+				0x8f,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0xff, 0xff, 0xff, 0xff,
+			},
+		},
+		{
+			name: "array dimensions",
+			b: []byte{
+				// variant encoding mask
+				0xcf,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// array values
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+				0xff, 0xff, 0xff, 0xff,
+				0x01, 0x00, 0x00, 0x00, 'd',
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := new(Variant)
+			_, err := Decode(tt.b, v)
+			require.NoError(t, err, "Decode failed")
+
+			got, err := v.Encode()
+			require.NoError(t, err, "Encode failed")
+			require.Equal(t, tt.b, got, "Encoded payload not equal")
+		})
+	}
+}
+
+func TestVariantEncodeUnsupportedValue(t *testing.T) {
+	// a value with no encoding writes nothing and leaves a truncated
+	// message, so Encode reports an error instead
+	v := &Variant{mask: byte(TypeIDString), value: 42}
+	_, err := v.Encode()
+	require.Error(t, err, "expected an error for a value that cannot be encoded")
+	require.EqualError(t, err, "opcua: invalid variant value type int")
 }
 
 func TestMustVariant(t *testing.T) {
@@ -529,7 +684,7 @@ func TestArray(t *testing.T) {
 		}
 
 		_, err := Decode(b, MustVariant([]uint32{0}))
-		require.ErrorIs(t, err, errUnbalancedSlice)
+		require.ErrorIs(t, err, StatusBadDecodingError)
 	})
 	t.Run("length too big", func(t *testing.T) {
 		b := []byte{
@@ -599,6 +754,34 @@ func TestArray(t *testing.T) {
 		_, err := Decode(b, MustVariant([][]uint32{{}, {}}))
 		require.ErrorIs(t, err, StatusBadEncodingLimitsExceeded)
 	})
+	t.Run("length negative", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask
+			0x87,
+			// array length
+			0xfe, 0xff, 0xff, 0xff, // -2
+		}
+
+		_, err := Decode(b, MustVariant([]uint32{0}))
+		require.ErrorIs(t, err, StatusBadEncodingLimitsExceeded)
+	})
+	t.Run("dimensions length exceeds remaining bytes", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask
+			0xc7,
+			// array length
+			0x00, 0x00, 0x00, 0x00,
+			// array values
+			// array dimensions length
+			0x00, 0x00, 0x10, 0x00, // 1048576, but no dimensions follow
+		}
+		v := MustVariant([]uint32{0})
+
+		_, err := Decode(b, v)
+
+		require.ErrorIs(t, err, StatusBadEncodingLimitsExceeded)
+		require.Empty(t, v.ArrayDimensions())
+	})
 }
 
 func TestSet(t *testing.T) {
@@ -627,6 +810,30 @@ func TestSet(t *testing.T) {
 				mask:        byte(VariantArrayValues | TypeIDByteString),
 				arrayLength: 2,
 				value:       [][]byte{{0xca, 0xfe}, {0xaf, 0xfe}},
+			},
+		},
+		{
+			v: [][]byte{{0xca, 0xfe}, {0xaf}},
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: 2,
+				value:       [][]byte{{0xca, 0xfe}, {0xaf}},
+			},
+		},
+		{
+			v: [][]byte{},
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: 0,
+				value:       [][]byte{},
+			},
+		},
+		{
+			v: [][]byte(nil),
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: -1,
+				value:       [][]byte(nil),
 			},
 		},
 		{
@@ -769,10 +976,30 @@ func TestSliceDim(t *testing.T) {
 			dim: []int32{3, 0},
 			len: 0,
 		},
+		{
+			v:   [][]byte{{0, 1}, {9}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2},
+			len: 2,
+		},
+		{
+			v:   [][][]byte{{{1}, {2, 3}}, {{4, 5, 6}, {}}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2, 2},
+			len: 4,
+		},
 
 		// error flows
 		{
 			v:   [][]int{{1, 1}, {2, 2, 2}, {3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   []ByteArray{{1}, {2, 3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   [][][]byte{{{1}}, {{2}, {3}}},
 			err: errUnbalancedSlice,
 		},
 	}
@@ -786,6 +1013,54 @@ func TestSliceDim(t *testing.T) {
 			require.Equal(t, tt.len, len)
 		})
 	}
+}
+
+func TestVariantDecodeArrayDimensionsOverflow(t *testing.T) {
+	// OPC 10000-6 §5.2.2.16: if ArrayDimensions are inconsistent with the
+	// ArrayLength, the decoder shall stop. The product of the dimensions
+	// must therefore be computed without overflow: dimensions
+	// [4, 1073741825] have the product 2^32+4 against an array length of 4
+	// and must be rejected, while the same elements with dimensions [2, 2]
+	// remain decodable.
+	t.Run("product overflows int32", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask: Boolean | array values | array dimensions
+			0xc1,
+			// array length
+			0x04, 0x00, 0x00, 0x00,
+			// array values
+			0x01, 0x01, 0x01, 0x01,
+			// array dimensions length
+			0x02, 0x00, 0x00, 0x00,
+			// array dimensions: [4, 1073741825]
+			0x04, 0x00, 0x00, 0x00,
+			0x01, 0x00, 0x00, 0x40,
+		}
+
+		_, err := Decode(b, &Variant{})
+		require.ErrorIs(t, err, StatusBadDecodingError)
+	})
+	t.Run("consistent dimensions still decode", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask: Boolean | array values | array dimensions
+			0xc1,
+			// array length
+			0x04, 0x00, 0x00, 0x00,
+			// array values
+			0x01, 0x01, 0x01, 0x01,
+			// array dimensions length
+			0x02, 0x00, 0x00, 0x00,
+			// array dimensions: [2, 2]
+			0x02, 0x00, 0x00, 0x00,
+			0x02, 0x00, 0x00, 0x00,
+		}
+
+		v := &Variant{}
+		_, err := Decode(b, v)
+		require.NoError(t, err)
+		require.Equal(t, []int32{2, 2}, v.ArrayDimensions())
+		require.Equal(t, [][]bool{{true, true}, {true, true}}, v.Value())
+	})
 }
 
 func TestVariantUnsupportedType(t *testing.T) {
@@ -1240,12 +1515,115 @@ func TestVariantValueHelpers(t *testing.T) {
 }
 
 func TestDecodeInvalidType(t *testing.T) {
-	b := []byte{
-		// variant encoding mask
-		0x20, // invalid type id
+	// A type id above 31 is invalid, and the decoder reports it wrapped in
+	// StatusBadDecodingError, which errors.Is finds. That rule is
+	// gopcua's own; OPC 10000-6 §5.2.2.16 says nothing about ids above
+	// the unassigned range.
+	tests := []struct {
+		name string
+		b    []byte
+	}{
+		{
+			name: "type id 32",
+			b: []byte{
+				// variant encoding mask
+				0x20, // invalid type id
+			},
+		},
+		{
+			name: "type id 63",
+			b: []byte{
+				// variant encoding mask
+				0x3f, // invalid type id
+			},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &Variant{}
+			_, err := v.Decode(tt.b)
+			require.ErrorIs(t, err, StatusBadDecodingError)
+		})
+	}
+}
 
-	v := &Variant{}
-	_, err := v.Decode(b)
-	require.EqualError(t, err, "opcua: invalid type id: 32")
+func TestDecodeUnassignedTypeIDs(t *testing.T) {
+	// OPC 10000-6 §5.2.2.16: "The built-in Type Ids 26 through 31 are not
+	// currently assigned but may be used in the future. Decoders shall
+	// accept these IDs, assume the Value contains a ByteString or an array
+	// of ByteStrings and pass both onto the application. Encoders shall not
+	// use these IDs." The decoded variant therefore carries the ByteString
+	// type id, so a re-encode stays within the ids the clause allows
+	// encoders to use.
+	tests := []struct {
+		name string
+		b    []byte
+		want interface{}
+	}{
+		{
+			name: "26 scalar",
+			b: []byte{
+				// variant encoding mask: type id 26
+				0x1a,
+				// bytestring
+				0x03, 0x00, 0x00, 0x00, 'a', 'b', 'c',
+			},
+			want: []byte("abc"),
+		},
+		{
+			name: "31 scalar",
+			b: []byte{
+				// variant encoding mask: type id 31
+				0x1f,
+				// bytestring
+				0x02, 0x00, 0x00, 0x00, 'x', 'y',
+			},
+			want: []byte("xy"),
+		},
+		{
+			name: "30 array of bytestrings",
+			b: []byte{
+				// variant encoding mask: type id 30 | array values
+				0x9e,
+				// array length
+				0x02, 0x00, 0x00, 0x00,
+				// bytestrings
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x02, 0x00, 0x00, 0x00, 'b', 'c',
+			},
+			want: [][]byte{[]byte("a"), []byte("bc")},
+		},
+		{
+			name: "29 array with dimensions",
+			b: []byte{
+				// variant encoding mask: type id 29 | array values | array dimensions
+				0xdd,
+				// array length
+				0x04, 0x00, 0x00, 0x00,
+				// bytestrings
+				0x01, 0x00, 0x00, 0x00, 'a',
+				0x01, 0x00, 0x00, 0x00, 'b',
+				0x01, 0x00, 0x00, 0x00, 'c',
+				0x01, 0x00, 0x00, 0x00, 'd',
+				// array dimensions length
+				0x02, 0x00, 0x00, 0x00,
+				// array dimensions: [2, 2]
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+			},
+			want: [][][]byte{
+				{[]byte("a"), []byte("b")},
+				{[]byte("c"), []byte("d")},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &Variant{}
+			_, err := v.Decode(tt.b)
+			require.NoError(t, err)
+			require.Equal(t, TypeIDByteString, v.Type())
+			require.Equal(t, tt.want, v.Value())
+		})
+	}
 }
