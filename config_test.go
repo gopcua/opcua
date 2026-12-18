@@ -1,6 +1,7 @@
 package opcua
 
 import (
+	"context"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -877,6 +878,17 @@ func TestOptions(t *testing.T) {
 			},
 		},
 		{
+			name: `PreResolver()`,
+			opt:  PreResolver(nopPreResolver{}),
+			cfg: &Config{
+				dialer: func() *uacp.Dialer {
+					d := DefaultDialer()
+					d.PreResolver = nopPreResolver{}
+					return d
+				}(),
+			},
+		},
+		{
 			name: `MaxMessageSize()`,
 			opt:  MaxMessageSize(5),
 			cfg: &Config{
@@ -1049,3 +1061,7 @@ func TestBufferOptionsDoNotChangeDefaultClientACK(t *testing.T) {
 	require.Equal(t, want, *uacp.DefaultClientACK)
 	require.Equal(t, &want, DefaultDialer().ClientACK)
 }
+
+type nopPreResolver struct{}
+
+func (nopPreResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) { return nil, nil }

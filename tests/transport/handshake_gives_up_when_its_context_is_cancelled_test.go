@@ -14,9 +14,9 @@
 // "A Context may be canceled to indicate that work done on its behalf
 // should stop." (go/src/context/context.go:15). gopcua passes this row:
 // Handshake arms context.AfterFunc on the context to set a past deadline
-// on the connection when it is cancelled (uacp/conn.go:235-238), which
+// on the connection when it is cancelled (uacp/conn.go:340-343), which
 // unblocks the read the HEL is waiting on, and Handshake then returns
-// ctx.Err() (uacp/conn.go:243), so Dial returns.
+// ctx.Err() (uacp/conn.go:348), so Dial returns.
 //
 // Neighbouring rows: handshake_gives_up_at_its_context_deadline_test.go
 // is the same property on the deadline half of the same contract, and

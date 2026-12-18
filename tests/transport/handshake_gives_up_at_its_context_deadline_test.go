@@ -14,8 +14,8 @@
 // deadline half: "A Context with a deadline is canceled after the
 // deadline passes." (go/src/context/context.go:16). gopcua passes this
 // row as it stands: with a deadline present, Handshake sets the
-// connection's read deadline from the context (uacp/conn.go:259-260) and
-// the blocked Receive (uacp/conn.go:267) fails when the deadline passes,
+// connection's read deadline from the context (uacp/conn.go:364-365) and
+// the blocked Receive (uacp/conn.go:372) fails when the deadline passes,
 // so Dial returns. The row exists to guard that deadline path against a
 // change made to the cancellation path: a change that fixed the
 // cancellation while breaking the deadline would pass
