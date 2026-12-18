@@ -1,0 +1,5 @@
+# The gopcua organisation is maintained by UMH. This file tags the maintainer
+# for review on every pull request, including the pull requests Renovate opens
+# for dependency updates. It does not restrict approvals: other maintainers,
+# such as Jonathan Camp (@kung-foo), can approve any pull request.
+*       @JeremyTheocharis

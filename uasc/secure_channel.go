@@ -185,9 +185,15 @@ type SecureChannel struct {
 	// time returns the current time. When not set it defaults to time.Now().
 	time func() time.Time
 
+	// writeDeadline sets the write deadline of c. When not set it defaults to
+	// c.SetWriteDeadline; tests use it to observe or fail the deadline setup.
+	writeDeadline func(time.Time) error
+
 	// closing is channel used to indicate to go routines that the secure channel is closing
 	closing      chan struct{}
 	disconnected chan struct{}
+	// disconnectOnce closes disconnected exactly once (see markDisconnected).
+	disconnectOnce sync.Once
 
 	// startDispatcher ensures only one dispatcher is running
 	startDispatcher sync.Once
@@ -259,6 +265,29 @@ type SecureChannel struct {
 	// lock.
 	securityTokenID uint32
 
+	// openingReqID is the RequestID of the OpenSecureChannel request whose
+	// response the channel is waiting for, so that readChunk can hand a
+	// refused response to the caller waiting in open() (see refuseOPNResponse).
+	openingReqID atomic.Uint32
+
+	// opened reports whether the server channel has answered an
+	// OpenSecureChannel. openedMu guards openedPolicy and openedMode, the
+	// security of the token the channel accepted: the goroutine that
+	// receives the channel's messages writes them only once an
+	// OpenSecureChannel has passed every check (see
+	// handleOpenSecureChannelRequest) — a refused one commits nothing —
+	// and HasMessageSecurity reads them from other goroutines, so every
+	// access goes through the mutex. A renewal
+	// OpenSecureChannel may not change them (OPC 10000-4 §5.6.2.2: RENEW
+	// "creates a new SecurityToken for an existing SecureChannel"; a
+	// different policy or mode opens a different channel, not a new
+	// token for this one). opened itself is used only by the goroutine
+	// that receives the channel's messages.
+	openedMu     sync.Mutex
+	opened       bool
+	openedPolicy string
+	openedMode   ua.MessageSecurityMode
+
 	// errorCh receive dispatcher errors
 	errch chan<- error
 
@@ -298,6 +327,10 @@ func NewServerSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, errCh ch
 	s, err := newSecureChannel(endpoint, c, cfg, server, errCh, secureChannelID, sequenceNumber, securityTokenID)
 	if err != nil {
 		return nil, err
+	}
+
+	if cfg.OfferedSecurityPolicies == nil {
+		debug.Printf("uasc %d: Config.OfferedSecurityPolicies is nil: accepting every security policy and mode the channel can decrypt", s.c.ID())
 	}
 
 	s.openingInstance = newChannelInstance(s)
@@ -349,9 +382,38 @@ func newSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, kind channelKi
 		chunks:       make(map[uint32][]*MessageChunk),
 		chunkBytes:   make(map[uint32]uint64),
 		handlers:     make(map[uint32]chan *MessageBody),
+		// The security HasMessageSecurity reports until an
+		// OpenSecureChannel is accepted: the config the channel was
+		// created with.
+		openedPolicy: cfg.SecurityPolicyURI,
+		openedMode:   cfg.SecurityMode,
 	}
 
 	return s, nil
+}
+
+// markDisconnected closes disconnected once.
+func (s *SecureChannel) markDisconnected() {
+	s.disconnectOnce.Do(func() { close(s.disconnected) })
+}
+
+// Disconnected returns a channel that is closed once the client's receive
+// dispatcher has ended or is about to end: the connection is closed or the
+// channel was closed. It is closed before the io.EOF that ends the loop is
+// reported on the error channel. It is never closed on a server channel,
+// which runs no dispatcher.
+func (s *SecureChannel) Disconnected() <-chan struct{} {
+	return s.disconnected
+}
+
+// HasMessageSecurity reports whether the channel's accepted security token was
+// opened with message security, i.e. not with SecurityPolicy None and
+// MessageSecurityMode None. It reads the accepted token, never an
+// OpenSecureChannel still being validated.
+func (s *SecureChannel) HasMessageSecurity() bool {
+	s.openedMu.Lock()
+	defer s.openedMu.Unlock()
+	return s.openedPolicy != ua.SecurityPolicyURINone || s.openedMode != ua.MessageSecurityModeNone
 }
 
 func (s *SecureChannel) RemoteAddr() net.Addr {
@@ -371,9 +433,7 @@ func (s *SecureChannel) dispatcher() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	defer func() {
-		close(s.disconnected)
-	}()
+	defer s.markDisconnected()
 
 	for {
 		select {
@@ -381,6 +441,11 @@ func (s *SecureChannel) dispatcher() {
 			return
 		default:
 			msg := s.Receive(ctx)
+			if msg.Err == io.EOF {
+				// Mark the channel gone before reporting it, so a monitor
+				// that drops the report still sees it through Disconnected.
+				s.markDisconnected()
+			}
 			if msg.Err != nil && msg.isChannelError() {
 				select {
 				case <-s.closing:
@@ -608,6 +673,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 
 			// todo(fs): not sure this is correct
 			if req, ok := msg.Request().(*ua.OpenSecureChannelRequest); ok {
+				// Only a server handles an OpenSecureChannelRequest. A client
+				// that receives one drops it: it is a message it never asked
+				// for, and handling it would write into cfg, which on the
+				// client belongs to the caller and is reused for every dial.
+				if s.kind == client {
+					debug.Printf("uasc %d/%d: dropping %T", s.c.ID(), reqID, req)
+					return &MessageBody{}
+				}
 				if err := s.handleOpenSecureChannelRequest(reqID, req); err != nil {
 					debug.Printf("uasc %d/%d: handling %T failed: %v", s.c.ID(), reqID, req, err)
 					s.answerFailedOpen(err)
@@ -621,7 +694,14 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			// and the monitor's only when the status says the channel
 			// or the session is gone.
 			if resp := msg.Response(); resp != nil {
-				if status := resp.Header().ServiceResult; status != ua.StatusOK {
+				hdr := resp.Header()
+				if hdr == nil {
+					// a response without a ResponseHeader is malformed: there
+					// is no ServiceResult to check and no request it can answer.
+					msg.Err = errors.Errorf("sechan: %T carries no ResponseHeader: %w", resp, ua.StatusBadDecodingError)
+					return msg
+				}
+				if status := hdr.ServiceResult; status != ua.StatusOK {
 					msg.Err = status
 					msg.serviceFault = true
 					return msg
@@ -670,7 +750,11 @@ func (s *SecureChannel) hasHandler(reqID uint32) bool {
 func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	// read a full message from the underlying conn.
 	b, err := s.c.Receive()
-	if err == io.EOF || (err == nil && len(b) == 0) {
+	// A connection closed on our side (see abortPartialMessage) ends like
+	// one the peer closed, so the dispatcher marks the channel disconnected
+	// before it reports the end. Other transport failures take the
+	// errReadHeaderFailed path below.
+	if err == io.EOF || errors.Is(err, net.ErrClosed) || (err == nil && len(b) == 0) {
 		return nil, io.EOF
 	}
 	// do not wrap this error since it hides conn error
@@ -717,32 +801,75 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 			return nil, errors.Errorf("sechan: invalid state. openingInstance is nil.")
 		}
 
-		s.cfg.SecurityPolicyURI = m.SecurityPolicyURI
-		if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
-			s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
-			// Re-derive the receiver thumbprint from the peer certificate
-			// learned in the inbound OPN. No-op for the client path, where
-			// Thumbprint is already set from the endpoint's ServerCertificate
-			// at session open.
-			if len(s.cfg.RemoteCertificate) > 0 {
-				s.cfg.Thumbprint = uapolicy.Thumbprint(s.cfg.RemoteCertificate)
+		if s.kind == client {
+			// OPC 10000-6 §6.7.4: "The Client shall close the SecureChannel
+			// if the Certificate used to sign the response is not the same as
+			// the Certificate used to encrypt the request." A response that
+			// declares another SecurityPolicyURI — None included — is not
+			// signed with that certificate either, and one that declares
+			// another SenderCertificate is signed with a key the client never
+			// chose to trust. Refuse both before the response is decrypted or
+			// used, and never write into cfg: on the client it belongs to the
+			// caller, who passes the same config to every dial, so a response
+			// must not be able to change the security of later connections.
+			if m.SecurityPolicyURI != s.cfg.SecurityPolicyURI {
+				return nil, s.refuseOPNResponse(errors.Errorf(
+					"sechan: Bad_SecurityChecksFailed: OpenSecureChannel response declares security policy %q, want %q: %w",
+					m.SecurityPolicyURI, s.cfg.SecurityPolicyURI, ua.StatusBadSecurityChecksFailed,
+				))
 			}
-			debug.Printf("uasc %d: setting securityPolicy to %s", s.c.ID(), m.SecurityPolicyURI)
+			if s.cfg.SecurityPolicyURI != ua.SecurityPolicyURINone &&
+				!sameCertificate(m.AsymmetricSecurityHeader.SenderCertificate, s.cfg.RemoteCertificate) {
+				return nil, s.refuseOPNResponse(errors.Errorf(
+					"sechan: Bad_SecurityChecksFailed: OpenSecureChannel response not signed with the certificate the request was encrypted for: %w",
+					ua.StatusBadSecurityChecksFailed,
+				))
+			}
+		} else {
+			// A server accepts a SecureChannel only with the SecurityPolicy of
+			// one of its endpoints, so refuse the OPN here, before the channel
+			// adopts the policy and tries to decrypt with it. SecurityPolicy
+			// None is the exception: the discovery services shall not require
+			// message security (see server/service_handlers.go for the rule),
+			// so a client may always open a None channel for discovery, even
+			// when the server offers no None endpoint; the mode that goes with
+			// it is checked when the request is handled (see
+			// handleOpenSecureChannelRequest), since the SecurityMode sits
+			// inside the encrypted request body.
+			if s.cfg.OfferedSecurityPolicies != nil {
+				if _, ok := s.cfg.OfferedSecurityPolicies[m.SecurityPolicyURI]; !ok && m.SecurityPolicyURI != ua.SecurityPolicyURINone {
+					return nil, errors.Errorf("sechan: security policy %s is not one of the policies this server offers: %w", m.SecurityPolicyURI, ua.StatusBadSecurityPolicyRejected)
+				}
+			}
 
-			remoteCert, err := uapolicy.ParseCertificate(s.cfg.RemoteCertificate)
-			if err != nil {
-				return nil, err
-			}
-			remoteKey, ok := remoteCert.PublicKey.(*rsa.PublicKey)
-			if !ok {
-				return nil, ua.StatusBadCertificateInvalid
-			}
-			algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, s.openingInstance.sc.cfg.LocalKey, remoteKey)
-			if err != nil {
-				return nil, err
-			}
+			// The server learns the client's security policy and certificate
+			// from the OPN request, on a config that the server creates fresh
+			// per connection.
+			s.cfg.SecurityPolicyURI = m.SecurityPolicyURI
+			if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
+				s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
+				// Re-derive the receiver thumbprint from the peer certificate
+				// learned in the inbound OPN.
+				if len(s.cfg.RemoteCertificate) > 0 {
+					s.cfg.Thumbprint = uapolicy.Thumbprint(s.cfg.RemoteCertificate)
+				}
+				debug.Printf("uasc %d: setting securityPolicy to %s", s.c.ID(), m.SecurityPolicyURI)
 
-			s.openingInstance.algo = algo
+				remoteCert, err := uapolicy.ParseCertificate(s.cfg.RemoteCertificate)
+				if err != nil {
+					return nil, err
+				}
+				remoteKey, ok := remoteCert.PublicKey.(*rsa.PublicKey)
+				if !ok {
+					return nil, ua.StatusBadCertificateInvalid
+				}
+				algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, s.openingInstance.sc.cfg.LocalKey, remoteKey)
+				if err != nil {
+					return nil, err
+				}
+
+				s.openingInstance.algo = algo
+			}
 		}
 
 		decryptWith = s.openingInstance
@@ -773,6 +900,42 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	}
 
 	return m, nil
+}
+
+// sameCertificate reports whether two certificate fields carry the same leaf
+// certificate, the one that signs (uapolicy.ParseCertificate). A field may
+// carry a chain, leaf first, so a peer that sends its chain where the
+// endpoint listed only the leaf — or the reverse — still connects, while a
+// chain led by another certificate does not.
+func sameCertificate(a, b []byte) bool {
+	ac, err := uapolicy.ParseCertificate(a)
+	if err != nil {
+		return false
+	}
+	bc, err := uapolicy.ParseCertificate(b)
+	if err != nil {
+		return false
+	}
+	return ac.Equal(bc)
+}
+
+// refuseOPNResponse returns err for an OpenSecureChannel response the client
+// refuses and hands it to the handler waiting for that response. A readChunk
+// error carries no RequestID, so the dispatcher cannot route it to the
+// handler registered for the OpenSecureChannel request and the caller in
+// open() would wait for the request timeout instead of seeing the refusal.
+// Every other readChunk error still travels only to the monitor's error
+// channel (see dispatcher).
+func (s *SecureChannel) refuseOPNResponse(err error) error {
+	if ch, ok := s.popHandler(s.openingReqID.Load()); ok {
+		select {
+		case ch <- &MessageBody{Err: err}:
+		default:
+			// this should never happen since the chan is of size one
+			debug.Printf("uasc %d: unexpected state. channel write should always succeed.", s.c.ID())
+		}
+	}
+	return err
 }
 
 // verifyAndDecrypt verifies and optionally decrypts a message. if `instance` is given, then it will only use that
@@ -959,6 +1122,7 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 	}()
 
 	reqID := s.nextRequestID()
+	s.openingReqID.Store(reqID)
 
 	s.openingInstance.algo = algo
 	s.openingInstance.SetMaximumBodySize(int(s.c.SendBufSize()))
@@ -1010,6 +1174,12 @@ func clientNonce(cfg *Config, algo *uapolicy.EncryptionAlgorithm) ([]byte, error
 func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChannelResponse, requestType ua.SecurityTokenRequestType, localNonce []byte, instance *channelInstance) (err error) {
 	debug.Printf("sc.handleOpenSecureChannelResponse")
 
+	// The security token secures every later message, so a response that
+	// carries none is malformed: refuse it instead of reading the field.
+	if resp == nil || resp.SecurityToken == nil {
+		return errors.Errorf("sechan: OpenSecureChannelResponse carries no security token: %w", ua.StatusBadDecodingError)
+	}
+
 	// A RENEW is for the existing SecureChannel (OPC 10000-4 §5.6.2),
 	// so the response carries its own ChannelID.
 	if requestType == ua.SecurityTokenRequestTypeRenew && resp.SecurityToken.ChannelID != instance.secureChannelID {
@@ -1035,6 +1205,13 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 	}
 
 	instance.SetMaximumBodySize(int(s.c.SendBufSize()))
+
+	// The channel is open; commit the negotiated security the getters
+	// report (see the opened fields).
+	s.openedMu.Lock()
+	s.openedPolicy = s.cfg.SecurityPolicyURI
+	s.openedMode = s.cfg.SecurityMode
+	s.openedMu.Unlock()
 
 	s.instancesMu.Lock()
 	defer s.instancesMu.Unlock()
@@ -1142,6 +1319,36 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		revisedLifetime = maxSecurityTokenLifetimeMs
 	}
 
+	// A server accepts a SecureChannel only with the SecurityMode of one
+	// of its endpoints. The policy was already checked when the OPN chunk
+	// was read (see readChunk); this is where the mode, which sits inside
+	// the encrypted request body, is checked. A renewal cannot change the
+	// security of the open channel either.
+	//
+	// SecurityPolicy None with SecurityMode None is the exception: a
+	// server answers an OPN with this pair even when it offers no None
+	// endpoint, because the discovery services shall not require message
+	// security (see server/service_handlers.go for the rule), and then
+	// restricts the channel to the discovery services. SecurityPolicy
+	// None pairs with no mode but None, so anything else on that policy
+	// is refused.
+	if s.cfg.OfferedSecurityPolicies != nil {
+		if !s.securityModeOffered(s.cfg.SecurityPolicyURI, req.SecurityMode) &&
+			!(s.cfg.SecurityPolicyURI == ua.SecurityPolicyURINone && req.SecurityMode == ua.MessageSecurityModeNone) {
+			return ua.StatusBadSecurityModeRejected
+		}
+	}
+	if s.opened {
+		if s.cfg.SecurityPolicyURI != s.openedPolicy {
+			return ua.StatusBadSecurityPolicyRejected
+		}
+		if req.SecurityMode != s.openedMode {
+			return ua.StatusBadSecurityModeRejected
+		}
+	}
+
+	s.cfg.Lifetime = req.RequestedLifetime
+
 	s.cfg.Lifetime = revisedLifetime
 	s.cfg.SecurityMode = req.SecurityMode
 
@@ -1245,7 +1452,29 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	// live tokens and the bucket stays bounded.
 	go s.scheduleExpiration(instance)
 
+	// The channel is open. Commit the security the getters report only
+	// now that every check has passed, so a request handled while a
+	// later OpenSecureChannel is being refused still sees the security
+	// of the accepted token; a renewal of it must keep this security
+	// (see the opened fields).
+	s.opened = true
+	s.openedMu.Lock()
+	s.openedPolicy = s.cfg.SecurityPolicyURI
+	s.openedMode = req.SecurityMode
+	s.openedMu.Unlock()
+
 	return nil
+}
+
+// securityModeOffered reports whether the server offers the security mode
+// with the policy on one of its endpoints.
+func (s *SecureChannel) securityModeOffered(policyURI string, mode ua.MessageSecurityMode) bool {
+	for _, m := range s.cfg.OfferedSecurityPolicies[policyURI] {
+		if m == mode {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
@@ -1372,6 +1601,8 @@ func (s *SecureChannel) sendRequestWithTimeout(
 
 	ch, err := s.sendAsyncWithTimeout(ctx, req, reqID, instance, authToken, respRequired, timeout)
 	s.pendingReq.Done()
+	// sendAsyncWithTimeout drops a handler it registered when it returns
+	// an error.
 	if err != nil {
 		return err
 	}
@@ -1459,6 +1690,11 @@ func (s *SecureChannel) SendRequestWithTimeout(ctx context.Context, req ua.Reque
 	return s.sendRequestWithTimeout(ctx, req, s.nextRequestID(), active, authToken, timeout, h)
 }
 
+// sendAsyncWithTimeout writes a request and returns the channel its
+// response arrives on. When the send fails, the request's handler is
+// removed again and the SequenceNumber is put back unless a byte reached
+// the socket. When it fails with only part of the message on the wire,
+// the connection is closed (see abortPartialMessage).
 func (s *SecureChannel) sendAsyncWithTimeout(
 	ctx context.Context,
 	req ua.Request,
@@ -1467,7 +1703,13 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	authToken *ua.NodeID,
 	respRequired bool,
 	timeout time.Duration,
-) (<-chan *MessageBody, error) {
+) (resp <-chan *MessageBody, err error) {
+	// A context that is already done must not draw a SequenceNumber or
+	// register a handler. OPC 10000-6 §6.7.2.4: the number "shall be
+	// incremented by exactly one for each MessageChunk sent".
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	instance.Lock()
 	defer instance.Unlock()
@@ -1478,16 +1720,49 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
+	// A cancel that arrived while this send waited for the locks must
+	// not draw a SequenceNumber either.
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// newRequestMessage draws the first SequenceNumber before the body is
+	// encoded. sendMu is held for the whole send, so nothing else can move
+	// the counter. Put it back on error only if no byte of the first chunk
+	// reached the socket.
+	seq := s.sendSequenceNumber
+	var wrote bool
+	var registered bool
+	// The peer waits for the rest of a message it has seen part of: after
+	// a chunk cut off mid-write it reads the next message's bytes as the
+	// rest of the chunk, after whole chunks it keeps an unfinished
+	// message. So a failure after the first byte and before the last
+	// chunk is complete closes the connection.
+	var sent, total int
+	defer func() {
+		if err != nil && !wrote {
+			s.sendSequenceNumber = seq
+		}
+		if err != nil && wrote && sent < total {
+			s.abortPartialMessage(reqID, err)
+		}
+		// Whoever pops a handler owns its channel and may close it: the
+		// dispatcher and failPending only send to channels they popped.
+		if err != nil && registered {
+			if ch, ok := s.popHandler(reqID); ok {
+				close(ch)
+			}
+		}
+	}()
+
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	var resp chan *MessageBody
-
 	if respRequired {
 		// register the handler if a callback was passed
-		resp = make(chan *MessageBody, 1)
+		ch := make(chan *MessageBody, 1)
 
 		s.handlersMu.Lock()
 
@@ -1496,20 +1771,29 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, errors.Errorf("error: duplicate handler registration for request id %d", reqID)
 		}
 
-		s.handlers[reqID] = resp
+		s.handlers[reqID] = ch
 		s.handlersMu.Unlock()
+		resp = ch
+		registered = true
 	}
 
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
 	if err != nil {
 		return nil, err
 	}
+	total = len(chunks)
 
+	// ctx is checked only on the first chunk, before it is written. A
+	// cancel there is an error and the defer puts the counter back.
+	// After a byte of the first chunk has reached the socket,
+	// cancellation does not stop the loop. A sign or write error still
+	// returns; the counter is restored only if no byte of the first
+	// chunk reached the socket.
 	for i, chunk := range chunks {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if i == 0 {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		if i > 0 { // fix sequence number on subsequent chunks
 			number := instance.nextSequenceNumber()
@@ -1521,13 +1805,35 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, err
 		}
 
-		// send the message
-		var n int
-		s.c.SetWriteDeadline(time.Now().Add(timeout))
-		if n, err = s.c.Write(chunk); err != nil {
+		// Each chunk gets the service timeout, but never past the
+		// caller's own deadline.
+		deadline := s.timeNow().Add(timeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		if err = s.setWriteDeadline(deadline); err != nil {
 			return nil, err
 		}
-		s.c.SetWriteDeadline(time.Time{})
+
+		// A short write that returns an error has still put bytes on the
+		// socket, so the SequenceNumber is spent. Record that before
+		// checking err.
+		var n int
+		n, err = s.c.Write(chunk)
+		if n > 0 {
+			wrote = true
+		}
+		clearErr := s.setWriteDeadline(time.Time{})
+		if err != nil {
+			return nil, err
+		}
+		if n != len(chunk) {
+			return nil, io.ErrShortWrite
+		}
+		sent++
+		if clearErr != nil {
+			return nil, clearErr
+		}
 
 		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
@@ -1554,10 +1860,19 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 	}
 
 	var bytesSent int
+	// See sendAsyncWithTimeout: a message cut off on the wire breaks the
+	// framing of the connection.
+	fail := func(written bool, err error) (int, error) {
+		if written {
+			s.abortPartialMessage(reqID, err)
+		}
+		return bytesSent, err
+	}
+
 	for i, chunk := range chunks {
 		select {
 		case <-ctx.Done():
-			return bytesSent, ctx.Err()
+			return fail(i > 0, ctx.Err())
 		default:
 		}
 
@@ -1574,17 +1889,17 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 		// security footer covers the whole encoded chunk.
 		chunk, err = instance.signAndEncrypt(m, chunk)
 		if err != nil {
-			return bytesSent, err
+			return fail(i > 0, err)
 		}
 
 		// UASC writes are expected to flush complete chunks. Treat short writes as
 		// a hard error instead of silently truncating the response stream.
 		n, err := s.c.Write(chunk)
 		if err != nil {
-			return bytesSent, err
+			return fail(i > 0 || n > 0, err)
 		}
 		if len(chunk) != n {
-			return bytesSent, errors.Errorf("uasc: incomplete message %T sent len=%d sent=%d", body, len(chunk), n)
+			return fail(true, errors.Errorf("uasc: incomplete message %T sent len=%d sent=%d", body, len(chunk), n))
 		}
 
 		bytesSent += n
@@ -1727,6 +2042,22 @@ func (s *SecureChannel) close() error {
 	}
 
 	return io.EOF
+}
+
+// abortPartialMessage closes the connection after a failure left part of
+// a message on the wire, which the peer would otherwise wait to complete
+// (see sendAsyncWithTimeout). Closing it ends the receive loop (readChunk
+// reports it as io.EOF) and hands over to the reconnect path.
+func (s *SecureChannel) abortPartialMessage(reqID uint32, cause error) {
+	debug.Printf("uasc %d/%d: closing the connection after a partial message: %v", s.c.ID(), reqID, cause)
+	_ = s.c.Close()
+}
+
+func (s *SecureChannel) setWriteDeadline(t time.Time) error {
+	if s.writeDeadline != nil {
+		return s.writeDeadline(t)
+	}
+	return s.c.SetWriteDeadline(t)
 }
 
 func (s *SecureChannel) timeNow() time.Time {
