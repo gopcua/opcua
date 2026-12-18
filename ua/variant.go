@@ -535,7 +535,9 @@ func sliceDim(val reflect.Value) (typ reflect.Type, dim []int32, count int32, er
 		return val.Type().Elem(), append([]int32{0}, dim...), 0, nil
 	}
 
-	// check that inner slices all have the same length
+	// check that inner slices all have the same length. A []byte element
+	// is a ByteString value with a length of its own, not a further
+	// dimension.
 	if val.Index(0).Kind() == reflect.Slice && val.Index(0).Type() != reflect.TypeOf([]byte{}) {
 		for i := 0; i < val.Len(); i++ {
 			if val.Index(i).Len() != val.Index(0).Len() {
