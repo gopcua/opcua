@@ -117,7 +117,7 @@ func decodeStruct(b []byte, val reflect.Value, name string, depth int) (int, err
 		f := val.Field(i)
 		if f.Type().Kind() == reflect.Ptr {
 			f.Set(reflect.New(f.Type().Elem()))
-			// fmt.Printf("decode: %s has type %v and has new value %#v\n", fname, f.Type(), f.Interface())
+			// fmt.Printf("decode: %s has type %v and has new value %#v\n", fieldName(name, valt, i), f.Type(), f.Interface())
 		}
 
 		n, err := decode(b[pos:], f, fieldName(name, valt, i), depth+1)
