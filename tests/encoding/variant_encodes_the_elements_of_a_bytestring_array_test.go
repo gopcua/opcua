@@ -41,10 +41,9 @@
 // own decode half - is the yardstick. What it deliberately does not
 // assert: the Go value the decoder produced - the unit table in
 // ua/variant_test.go holds that for the shapes it covers; that
-// ua.NewVariant builds these values - it rejects an array whose
-// ByteString elements differ in length (a nil among non-empty elements
-// is one such case), so the packets here come off the wire, which is how
-// a client meets such a value; and multi-dimensional arrays, which the
+// ua.NewVariant builds these values, which
+// variant_builds_bytestring_elements_of_any_length_test.go holds; and
+// multi-dimensional arrays, which the
 // same unit table covers. The scalar control guards the other half of
 // the fix: a scalar []byte must still encode as one ByteString, not come
 // apart into an array of Byte values, which is what an encoder that
