@@ -762,8 +762,14 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
+// setState reports s only when it differs from the current state, since
+// StateChangedFunc and StateChangedCh receive state changes. Swap makes
+// the store and the comparison one step, so two goroutines setting the
+// same state report it once.
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():
