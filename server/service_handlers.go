@@ -6,8 +6,11 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 	"time"
 
+	"github.com/gopcua/opcua/errors"
 	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -117,7 +120,7 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	default:
 		h, ok := s.handlers[typeID]
 		if ok {
-			resp, err = h(sc, req, reqID)
+			resp, err = s.callHandler(h, sc, req, reqID)
 		} else {
 			if typeID == 0 {
 				if s.cfg.logger != nil {
@@ -128,11 +131,15 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 		}
 	}
 
+	var handle uint32
+	if h := req.Header(); h != nil {
+		handle = h.RequestHandle
+	}
 	if err != nil {
 		if statusCode, ok := err.(ua.StatusCode); ok {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, statusCode)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, statusCode)}
 		} else {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, ua.StatusBadUnexpectedError)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadUnexpectedError)}
 		}
 	}
 
@@ -141,11 +148,33 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	}
 
 	err = sc.SendResponseWithContext(ctx, reqID, resp)
+	if errors.Is(err, ua.StatusBadEncodingError) {
+		// Nothing was written: answer the request, or the client waits
+		// for its timeout.
+		if s.cfg.logger != nil {
+			s.cfg.logger.Error(fmt.Sprintf("encoding the response to %T failed: %v", req, err))
+		}
+		err = sc.SendResponseWithContext(ctx, reqID, &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadEncodingError)})
+	}
 	if err != nil {
 		if s.cfg.logger != nil {
 			s.cfg.logger.Warn("Error sending response: %s\n", err)
 		}
 	}
+}
+
+// callHandler calls h and turns a panic in it into Bad_InternalError, so
+// that it fails only this request and not the server.
+func (s *Server) callHandler(h Handler, sc *uasc.SecureChannel, req ua.Request, reqID uint32) (resp ua.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.cfg.logger != nil {
+				s.cfg.logger.Error(fmt.Sprintf("handling %T panicked: %v\n%s", req, r, debug.Stack()))
+			}
+			resp, err = nil, ua.StatusBadInternalError
+		}
+	}()
+	return h(sc, req, reqID)
 }
 
 // discoveryOnlyChannel reports whether sc is a None channel the server does

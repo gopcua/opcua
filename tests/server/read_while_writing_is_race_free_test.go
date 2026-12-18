@@ -414,16 +414,3 @@ func parseReads(out string) (int, string) {
 	}
 	return 0, "the child printed no read-count line, so its window cannot be scored"
 }
-
-// excerpt trims a child's output to a size a failure line can carry,
-// keeping the head and the tail: the detector's report line sits at the
-// head of a child's output and its own failure line prints last, so
-// trimming cannot hide either.
-func excerpt(out string) string {
-	const half = 1000
-	out = strings.TrimSpace(out)
-	if len(out) <= 2*half {
-		return out
-	}
-	return out[:half] + "..." + out[len(out)-half:]
-}

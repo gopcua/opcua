@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -127,11 +129,26 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 			notify(item.Sub, val)
 			continue
 		}
-		dv := ns.Attribute(n, item.Req.ItemToMonitor.AttributeID)
-		val.Value = dv
+		val.Value = s.attribute(ns, n, item.Req.ItemToMonitor.AttributeID)
 		notify(item.Sub, val)
 	}
 
+}
+
+// attribute reads an attribute for a notification. CreateMonitoredItems
+// calls ChangeNotification on a goroutine of its own, outside the request,
+// so a panic in the namespace, such as in an application's value function,
+// is turned into Bad_InternalError here instead of ending the server.
+func (s *MonitoredItemService) attribute(ns NameSpace, n *ua.NodeID, attr ua.AttributeID) (dv *ua.DataValue) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.SubService.srv.cfg.logger != nil {
+				s.SubService.srv.cfg.logger.Error(fmt.Sprintf("reading %s for a notification panicked: %v\n%s", n, r, debug.Stack()))
+			}
+			dv = &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: ua.StatusBadInternalError}
+		}
+	}()
+	return ns.Attribute(n, attr)
 }
 
 // notify hands val to the subscription's background task, or drops it once that task has
