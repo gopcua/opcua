@@ -8,8 +8,8 @@
 // client configured with ReconnectInterval(d) leaves at least d between
 // successive attempts.
 //
-// No other row here measures when the client acts, only what it sends, so
-// this one has no neighbouring row.
+// The neighbour is retry_delay_after_failed_session_step_test.go, which
+// checks the same wait when a step after OpenSecureChannel fails.
 //
 // After the drop the server accepts every connection and closes it at once, so
 // each attempt fails at OpenSecureChannel. The server timestamps each accept,
@@ -43,30 +43,7 @@ import (
 	"time"
 )
 
-const (
-	shortInterval = 300 * time.Millisecond
-	longInterval  = 1200 * time.Millisecond
-
-	// settleRetries replaces settleDefault for these runs: long enough for
-	// about eleven attempts at the short interval and three at the long one.
-	settleRetries = 3500 * time.Millisecond
-
-	// minRetryAttempts is the fewest attempts that give one gap to measure.
-	minRetryAttempts = 2
-)
-
 func TestRetryDelayAfterFailedOpen(t *testing.T) {
-	// A tripwire, not a check: all of it is constants, so a settleRetries
-	// shortened, or a longInterval lengthened, until the window no longer
-	// holds minRetryAttempts fails the build rather than a run. The long
-	// interval is the binding one; the short one is well inside the window.
-	//
-	// It budgets a whole interval more than the attempts need: minRetryAttempts
-	// attempts leave minRetryAttempts-1 gaps between them, and the extra
-	// interval is slack for the time the client spends noticing the drop
-	// before the first attempt, which no gap covers.
-	const _ = uint64(settleRetries - minRetryAttempts*longInterval)
-
 	var gaps []time.Duration
 	for _, interval := range []time.Duration{shortInterval, longInterval} {
 		run := runScenario(runOptions{
@@ -102,28 +79,4 @@ func TestRetryDelayAfterFailedOpen(t *testing.T) {
 	}
 	t.Logf("smallest gap between attempts: %s at an interval of %s, %s at %s",
 		atShort, shortInterval, atLong, longInterval)
-}
-
-// smallestGap reports the smallest gap between the connection attempts the
-// client made after the drop, and how many it made. It reads AcceptedAt rather
-// than request connections because a refused attempt leaves no request. Below
-// minRetryAttempts there is no gap to measure and smallest is zero.
-func smallestGap(run runRecord) (smallest time.Duration, attempts int) {
-	var at []time.Time
-	for _, a := range run.AcceptedAt {
-		if a.After(run.DropAt) {
-			at = append(at, a)
-		}
-	}
-	if len(at) < minRetryAttempts {
-		return 0, len(at)
-	}
-
-	smallest = at[1].Sub(at[0])
-	for i := 2; i < len(at); i++ {
-		if gap := at[i].Sub(at[i-1]); gap < smallest {
-			smallest = gap
-		}
-	}
-	return smallest, len(at)
 }

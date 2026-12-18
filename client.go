@@ -421,6 +421,15 @@ func (c *Client) monitor(ctx context.Context) {
 				activeSubs      int                 // number of active subscriptions to resume/recreate
 			)
 
+			waitReconnectInterval := func() bool {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(c.cfg.sechan.ReconnectInterval):
+					return true
+				}
+			}
+
 			for action != none {
 
 				select {
@@ -510,6 +519,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -538,11 +550,17 @@ func (c *Client) monitor(ctx context.Context) {
 						if err != nil {
 							dlog.Printf("recreate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						if err := c.ActivateSession(ctx, s); err != nil {
 							dlog.Printf("reactivate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Print("session recreated")
@@ -552,6 +570,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -635,6 +656,21 @@ func (c *Client) monitor(ctx context.Context) {
 			// clear sechan errors from reconnection
 			for len(c.sechanErr) > 0 {
 				<-c.sechanErr
+			}
+
+			// The drain can also drop the io.EOF of the channel the
+			// reconnect just opened, for example when a send cut a message
+			// off and closed it. Report it again, so the client does not
+			// stay Connected on a closed channel.
+			if sc := c.SecureChannel(); sc != nil {
+				select {
+				case <-sc.Disconnected():
+					select {
+					case c.sechanErr <- io.EOF:
+					default:
+					}
+				default:
+				}
 			}
 
 			switch {
@@ -726,8 +762,14 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
+// setState reports s only when it differs from the current state, since
+// StateChangedFunc and StateChangedCh receive state changes. Swap makes
+// the store and the comparison one step, so two goroutines setting the
+// same state report it once.
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():

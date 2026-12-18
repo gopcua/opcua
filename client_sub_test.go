@@ -29,6 +29,10 @@ func (c *stubClient) Send(ctx context.Context, req ua.Request, h func(ua.Respons
 	c.mu.Lock()
 	c.requests = append(c.requests, req)
 	c.mu.Unlock()
+	// Like uasc, a request whose context is done is not sent.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return c.send(req, h)
 }
 
@@ -417,6 +421,12 @@ func TestSubscriptionMonitorRejectsShortResults(t *testing.T) {
 		})
 	}
 	shortResults := func(req ua.Request, h func(ua.Response) error) error {
+		if del, ok := req.(*ua.DeleteMonitoredItemsRequest); ok {
+			return h(&ua.DeleteMonitoredItemsResponse{
+				ResponseHeader: &ua.ResponseHeader{},
+				Results:        make([]ua.StatusCode, len(del.MonitoredItemIDs)),
+			})
+		}
 		return h(&ua.CreateMonitoredItemsResponse{
 			ResponseHeader: &ua.ResponseHeader{},
 			Results: []*ua.MonitoredItemCreateResult{{
@@ -435,7 +445,7 @@ func TestSubscriptionMonitorRejectsShortResults(t *testing.T) {
 	t.Run("shorter than the items", func(t *testing.T) {
 		sub := &Subscription{SubscriptionID: 1, c: &stubClient{send: shortResults}, items: map[uint32]*monitoredItem{}}
 		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, items...)
-		require.Equal(t, ua.StatusBadUnknownResponse, err)
+		require.ErrorIs(t, err, ua.StatusBadUnknownResponse)
 	})
 }
 

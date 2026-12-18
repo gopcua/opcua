@@ -31,9 +31,10 @@
 // where this row scores what the channel does with the numbers the
 // token governs; service_fault_leaves_the_channel_open_test.go scores
 // a well-formed answer's effect on the channel, where this row scores
-// chunks that fail verification, which do close it. The sender
-// direction of §6.7.2.4 - the client's own chunks incrementing by
-// exactly one - is spec-clean on every tree measured and is not a row.
+// chunks that fail verification, which do close it;
+// never_written_request_consumes_no_sequence_number_test.go scores the
+// sender direction of §6.7.2.4, the client's own chunks incrementing by
+// exactly one.
 //
 // The row runs against the scripted peer from harness.go twice - a
 // fresh peer and a fresh client each time, under SecurityPolicy

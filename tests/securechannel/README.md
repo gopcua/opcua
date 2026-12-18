@@ -6,17 +6,23 @@ only what is specific to the securechannel package.
 A row here scores what the **SecureChannel** does between the transport
 and the algorithms: OPC 10000-6 §6.7 and OPC 10000-4 §5.6 govern the
 channel's lifecycle and the verification of the chunks it carries, and
-gopcua's `uasc` package is that channel in code. The rows score four
+gopcua's `uasc` package is that channel in code. The rows score eight
 behaviours a client sees from the wire: a security token's life measured
 on the client's clock, the channel's survival of a ServiceFault, the
-rejection of a chunk secured with an expired token, and the verification
-of the sequence numbers the channel receives.
+rejection of a chunk secured with an expired token, the verification
+of the sequence numbers the channel receives, the report of a server's
+Error message to the caller that dialled, the sequence numbers the
+client writes after a request that never reached the wire, a send
+to a peer that stopped reading giving up at the caller's deadline, and
+the connection ending after a request was cut off on the wire.
 
 What the package does not score: the HEL/ACK exchange that precedes the
 OPN is `../transport`'s, the algorithms inside the OPN are
-`../securitypolicy`'s, and the sender direction of OPC 10000-6
-§6.7.2.4 - the client's own chunks incrementing by exactly one - is
-spec-clean on every tree measured, so it is not a row. The
+`../securitypolicy`'s. The sender direction of OPC 10000-6 §6.7.2.4 -
+the client's own chunks incrementing by exactly one - is scored only
+across a request that failed before its first byte was written
+(`never_written_request_consumes_no_sequence_number_test.go`); on
+exchanges that succeed it was spec-clean on every tree measured. The
 expired-token row scores only its Basic256Sha256/Sign arm: under
 SecurityPolicy None the receive path never compares the TokenId on the
 wire, so an old-token chunk is indistinguishable from a well-secured one
@@ -52,7 +58,7 @@ on a fixed tree too, and a None arm cannot score the behaviour.
   reads, each marked when it was the read bound passing rather than a
   client ending the connection - are what the rows read back, and the
   ServiceFault row's verdict rests on those records alone.
-- **Rows 1, 2 and 4 run under SecurityPolicy None**, so every chunk is
+- **Rows 1, 2, 4 and 5 run under SecurityPolicy None**, so every chunk is
   in the clear and the harness's `noneCodec` encodes and decodes them.
   The expired-token row runs under Basic256Sha256 in mode Sign, and the
   codec for that policy - the asymmetric and symmetric signing, with
@@ -115,9 +121,10 @@ says which stages its own check covers; the check the rows share is
 
 ## The knownBug ledger
 
-No constant stands in the package.
-
-Four rows pass and carry no constant:
+No constant stands. Five rows pass and carry none:
+`error_message_reaches_the_caller_test.go`, which
+https://github.com/gopcua/opcua/pull/903 closed by failing the requests
+in flight with an Error message that matches no request (issue #613),
 `security_token_lifetime_is_measured_from_receipt_test.go`, which PR
 #911 closed by measuring the token's lifetime from receipt,
 `service_fault_leaves_the_channel_open_test.go`, which PR #904 closed
