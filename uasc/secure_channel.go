@@ -1781,6 +1781,9 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	if err != nil {
 		return nil, err
 	}
+	if err = s.checkSendLimits(m, chunks, ua.StatusBadRequestTooLarge); err != nil {
+		return nil, err
+	}
 	total = len(chunks)
 
 	// ctx is checked only on the first chunk, before it is written. A
@@ -1844,16 +1847,46 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	return resp, nil
 }
 
+// symmetricChunkOverhead is the size of the headers in front of the body of a
+// symmetric chunk: message header (12), security header (4) and sequence
+// header (8).
+const symmetricChunkOverhead = 24
+
+// checkSendLimits reports tooLarge if the encoded message exceeds the
+// MaxMessageSize or MaxChunkCount the peer announced in its Acknowledge, so
+// that an oversized message is refused before any chunk is written instead of
+// making the peer close the connection (OPC 10000-6 §7.1.2.4). A limit of
+// zero means the peer set none. The message size counts the unencrypted body.
+func (s *SecureChannel) checkSendLimits(m *Message, chunks [][]byte, tooLarge ua.StatusCode) error {
+	if n := s.c.MaxChunkCount(); n > 0 && uint64(len(chunks)) > uint64(n) {
+		return tooLarge
+	}
+	if n := s.c.MaxMessageSize(); n > 0 {
+		var size uint64
+		for _, c := range chunks {
+			size += uint64(len(c))
+		}
+		if m.Header.MessageType != "OPN" {
+			size -= uint64(len(chunks)) * symmetricChunkOverhead
+		}
+		if size > uint64(n) {
+			return tooLarge
+		}
+	}
+	return nil
+}
+
 func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channelInstance, reqID uint32, m *Message, body any) (int, error) {
 	// Large service payloads may exceed a single UASC message body. Encode the
 	// full logical message up front, then stream each chunk in sequence while the
 	// caller holds the channel-instance lock.
 	//
-	// TODO: enforce the negotiated MaxMessageSize / MaxChunkCount here and abort
+	// TODO: enforce the limits the client announced in its Hello here and abort
 	// with Bad_ResponseTooLarge instead of writing an over-limit chunk stream.
-	// These limits are already enforced on the receive path (see the chunk-count
-	// and message-size checks in Receive) but not on send (OPC UA Part 6 §6.7.2;
-	// cf. open62541 adjustCheckMessageLimitsSym, .NET MessageLimitsExceeded).
+	// The Conn of a server holds the server's own Acknowledge, so the limits
+	// the client announced are not available here yet. Requests are checked in
+	// sendAsyncWithTimeout (OPC UA Part 6 §6.7.2; cf. open62541
+	// adjustCheckMessageLimitsSym, .NET MessageLimitsExceeded).
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
 	if err != nil {
 		return 0, err
