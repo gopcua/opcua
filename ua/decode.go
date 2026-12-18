@@ -112,18 +112,15 @@ func decodeStruct(b []byte, val reflect.Value, name string, depth int) (int, err
 	pos := 0
 	valt := val.Type()
 	for i := 0; i < val.NumField(); i++ {
-		ft := valt.Field(i)
-		fname := name + "." + ft.Name
-
 		// if the field is a pointer we need to create
 		// the value before we can marshal data into it.
 		f := val.Field(i)
 		if f.Type().Kind() == reflect.Ptr {
 			f.Set(reflect.New(f.Type().Elem()))
-			// fmt.Printf("decode: %s has type %v and has new value %#v\n", fname, f.Type(), f.Interface())
+			// fmt.Printf("decode: %s has type %v and has new value %#v\n", fieldName(name, valt, i), f.Type(), f.Interface())
 		}
 
-		n, err := decode(b[pos:], f, fname, depth+1)
+		n, err := decode(b[pos:], f, fieldName(name, valt, i), depth+1)
 		if err != nil {
 			return pos, err
 		}
@@ -181,8 +178,7 @@ func decodeSlice(b []byte, val reflect.Value, name string, depth int) (int, erro
 			a.Index(i).Set(reflect.New(elemType.Elem()))
 		}
 
-		ename := fmt.Sprintf("%s[%d]", name, i)
-		m, err := decode(b[pos:], a.Index(i), ename, depth+1)
+		m, err := decode(b[pos:], a.Index(i), elemName(name, i), depth+1)
 		if err != nil {
 			return pos, err
 		}
@@ -235,8 +231,7 @@ func decodeArray(b []byte, val reflect.Value, name string, depth int) (int, erro
 			a.Index(i).Set(reflect.New(elemType.Elem()))
 		}
 
-		ename := fmt.Sprintf("%s[%d]", name, i)
-		m, err := decode(b[pos:], a.Index(i), ename, depth+1)
+		m, err := decode(b[pos:], a.Index(i), elemName(name, i), depth+1)
 		if err != nil {
 			return pos, err
 		}
