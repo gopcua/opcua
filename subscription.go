@@ -484,6 +484,8 @@ func (s *Subscription) RevisedParameters() RevisedSubscriptionParameters {
 func (s *Subscription) publishTimeout() time.Duration {
 	revised := s.RevisedParameters()
 	keepAlive := time.Duration(revised.MaxKeepAliveCount) * revised.PublishingInterval
+	// The timeout below is one and a half keep-alive periods, so this cap
+	// keeps it, and the timeoutHint the Publish carries, within MaxTimeout.
 	if keepAlive > uasc.MaxTimeout/3*2 {
 		return uasc.MaxTimeout
 	}
