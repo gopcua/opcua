@@ -194,6 +194,11 @@ type Client struct {
 	// publishFunc is c.publish; tests replace it to hold a publish open.
 	publishFunc func(ctx context.Context) error
 
+	// republishFunc is the secure-channel exchange the republish walk runs
+	// for each Republish request; tests replace it to answer without a
+	// server.
+	republishFunc func(ctx context.Context, req *ua.RepublishRequest) (*ua.RepublishResponse, error)
+
 	// publishAt records when the publish loop last sent a PublishRequest
 	// and publishSawData whether its answer carried notification data.
 	// Only the publish loop's goroutine touches them, in publish() and
@@ -256,6 +261,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 	c.pauseSubscriptions(context.Background())
 	c.publishFunc = c.publish
+	c.republishFunc = c.republish
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
 	c.atomicState.Store(Closed)
@@ -415,6 +421,15 @@ func (c *Client) monitor(ctx context.Context) {
 				activeSubs      int                 // number of active subscriptions to resume/recreate
 			)
 
+			waitReconnectInterval := func() bool {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(c.cfg.sechan.ReconnectInterval):
+					return true
+				}
+			}
+
 			for action != none {
 
 				select {
@@ -439,8 +454,16 @@ func (c *Client) monitor(ctx context.Context) {
 						// todo(fs): down.
 						//
 						// https://github.com/gopcua/opcua/pull/470
+						//
+						// Capture the channel before closing the
+						// connection: after the close its dispatcher
+						// spins on the dead fd until sc.Close()
+						// stops it, and this action must close the
+						// channel it orphans even if the field
+						// changes underneath it.
+						sc := c.SecureChannel()
 						c.conn().Close()
-						if sc := c.SecureChannel(); sc != nil {
+						if sc != nil {
 							sc.Close()
 							c.setSecureChannel(nil)
 						}
@@ -496,6 +519,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -524,11 +550,17 @@ func (c *Client) monitor(ctx context.Context) {
 						if err != nil {
 							dlog.Printf("recreate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						if err := c.ActivateSession(ctx, s); err != nil {
 							dlog.Printf("reactivate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Print("session recreated")
@@ -538,6 +570,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -575,18 +610,7 @@ func (c *Client) monitor(ctx context.Context) {
 						default:
 							// otherwise, try a republish for the subscriptions that were transferred
 							// and recreate the rest.
-							for i := range res.Results {
-								transferResult := res.Results[i]
-								switch transferResult.StatusCode {
-								case ua.StatusBadSubscriptionIDInvalid:
-									dlog.Printf("sub %d: transfer subscription failed", subIDs[i])
-									subsToRecreate = append(subsToRecreate, subIDs[i])
-
-								default:
-									subsToRepublish = append(subsToRepublish, subIDs[i])
-									availableSeqs[subIDs[i]] = transferResult.AvailableSequenceNumbers
-								}
-							}
+							subsToRepublish, subsToRecreate, availableSeqs = splitTransferredSubscriptions(dlog, subIDs, res.Results)
 						}
 
 						action = restoreSubscriptions
@@ -634,6 +658,21 @@ func (c *Client) monitor(ctx context.Context) {
 				<-c.sechanErr
 			}
 
+			// The drain can also drop the io.EOF of the channel the
+			// reconnect just opened, for example when a send cut a message
+			// off and closed it. Report it again, so the client does not
+			// stay Connected on a closed channel.
+			if sc := c.SecureChannel(); sc != nil {
+				select {
+				case <-sc.Disconnected():
+					select {
+					case c.sechanErr <- io.EOF:
+					default:
+					}
+				default:
+				}
+			}
+
 			switch {
 			case activeSubs > 0:
 				dlog.Printf("resuming %d subscriptions", activeSubs)
@@ -669,6 +708,12 @@ func (c *Client) Dial(ctx context.Context) error {
 
 	if err := sc.Open(ctx); err != nil {
 		c.conn().Close()
+		// Open started the dispatcher; close the channel it runs on or
+		// it outlives this failed attempt and spins on the connection we
+		// just closed. Close is once-only and sends no CloseSecureChannel:
+		// the channel never opened, so there is nothing to close on the
+		// wire (and the dispatcher may already have stopped on its own).
+		sc.Close()
 		return err
 	}
 	c.setSecureChannel(sc)
@@ -688,6 +733,8 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.mcancel != nil {
 		c.mcancel()
 	}
+	// Capture the channel before closing it and the connection so that a
+	// channel a racing reconnect just installed is closed, not leaked.
 	if sc := c.SecureChannel(); sc != nil {
 		sc.Close()
 		c.setSecureChannel(nil)
@@ -715,8 +762,14 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
+// setState reports s only when it differs from the current state, since
+// StateChangedFunc and StateChangedCh receive state changes. Swap makes
+// the store and the comparison one step, so two goroutines setting the
+// same state report it once.
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():
@@ -1235,8 +1288,9 @@ func (c *Client) Call(ctx context.Context, req *ua.CallMethodRequest) (*ua.CallM
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Results) != 1 {
-		return nil, ua.StatusBadUnknownResponse
+	// Part 4, 5.12.2.2: Call answers one result per methodsToCall.
+	if err := checkResultCount(len(res.Results), 1); err != nil {
+		return nil, err
 	}
 	return res.Results[0], nil
 }
@@ -1426,6 +1480,16 @@ func safeAssign(t, ptrT interface{}) error {
 
 	// this is *ptrT = t
 	reflect.ValueOf(ptrT).Elem().Set(reflect.ValueOf(t))
+	return nil
+}
+
+// checkResultCount returns StatusBadUnknownResponse when a response carries a
+// different number of results than the request carried items. OPC 10000-4
+// sizes and orders these results like the request's items.
+func checkResultCount(got, want int) error {
+	if got != want {
+		return ua.StatusBadUnknownResponse
+	}
 	return nil
 }
 

@@ -17,9 +17,17 @@ exists so a reader can tell them from a behaviour nobody thought of.
 | an application-side value cache | the Client "should make sure that it does not overwrite newer data in the Client with older values provided through Republish" |
 | a configurable monitored node plus a ServerStatus node | "A Client should subscribe for the State Variable in the ServerStatus to detect shutdown" |
 | a server-initiated connection | reverse connect |
-| a run that goes silent without closing the transport | "The preferred mechanism for a Client to monitor the connection status is through the keep-alive of the Subscription" |
+| a run that stalls its stream without dropping the connection — SilentAfterDrop holds only post-drop connections silent, so the keep-alive behaviour still has no live connection that stops answering | "The preferred mechanism for a Client to monitor the connection status is through the keep-alive of the Subscription" |
 
 Some of these need more than the table says.
+
+**The transfer arm's result count is blocked with the activation fixture.**
+On this fixture the client never sends TransferSubscriptions: a session that
+survives the drop has its subscriptions republished instead, and the
+transfer step of `monitor` in `client.go` runs only when the session has to
+be recreated. So the client's reading of the transfer results - including
+the count it has to check before indexing its subscription ids by result
+position - has no stimulus here.
 
 **The failing-activation fixture is not another `runOptions` field.** `answer`
 grants every ActivateSession unconditionally, and `recordActivationFault` marks
