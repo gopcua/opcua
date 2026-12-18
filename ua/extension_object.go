@@ -41,6 +41,8 @@ type ExtensionObject struct {
 	// is not registered. It is empty when the body was decoded into Value.
 	// It is a string so that ExtensionObject stays comparable.
 	body string
+	// hasBody is set when body holds such a body, which can be empty.
+	hasBody bool
 }
 
 func NewExtensionObject(value interface{}) *ExtensionObject {
@@ -55,11 +57,12 @@ func NewExtensionObject(value interface{}) *ExtensionObject {
 // Body returns the undecoded binary body of an extension object whose type
 // is not registered with RegisterExtensionObject, so that it can be decoded
 // by the caller. The bytes are the encoded structure without the type id,
-// encoding mask and length prefix. It returns nil for an extension object
-// that was decoded into Value, and for an empty one. It returns a copy, so
-// changing it does not change what Encode writes.
+// encoding mask and length prefix; an empty body is an empty, non-nil slice.
+// It returns nil for an extension object that was decoded into Value, for
+// an empty extension object, and for a null or XML body. It returns a copy,
+// so changing it does not change what Encode writes.
 func (e *ExtensionObject) Body() []byte {
-	if e.body == "" {
+	if !e.hasBody {
 		return nil
 	}
 	return []byte(e.body)
@@ -72,7 +75,9 @@ func (e *ExtensionObject) Decode(b []byte) (int, error) {
 // decode implements nestedDecoder.
 func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 	buf := newBuffer(b, depth)
+	e.Value = nil
 	e.body = ""
+	e.hasBody = false
 	e.TypeID = new(ExpandedNodeID)
 	buf.ReadStruct(e.TypeID)
 
@@ -83,6 +88,12 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 
 	length := buf.ReadUint32()
 	if length == 0 || length == 0xffffffff || buf.Error() != nil {
+		// Keep the empty body of a type that is not registered, as below.
+		// has does not instantiate the type, which panics for a type
+		// registered by value.
+		if length == 0 && buf.Error() == nil && e.EncodingMask != ExtensionObjectXML && !eotypes.has(e.TypeID.NodeID) {
+			e.hasBody = true
+		}
 		return buf.Pos(), buf.Error()
 	}
 
@@ -106,6 +117,7 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 		// Keep the body so the caller can decode it. Converting to a string
 		// copies the bytes, so it does not alias the input.
 		e.body = string(body.Bytes())
+		e.hasBody = true
 		return buf.Pos(), buf.Error()
 	}
 
@@ -125,7 +137,7 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 	}
 
 	body := NewBuffer(nil)
-	if e.Value == nil && e.body != "" {
+	if e.Value == nil && e.hasBody {
 		// Write the undecoded body back unchanged.
 		body.Write([]byte(e.body))
 	} else {
@@ -140,7 +152,9 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 }
 
 func (e *ExtensionObject) UpdateMask() {
-	if e.Value == nil {
+	if e.Value == nil && e.hasBody {
+		e.EncodingMask = ExtensionObjectBinary
+	} else if e.Value == nil {
 		e.EncodingMask = ExtensionObjectEmpty
 	} else if _, ok := e.Value.(*XMLElement); ok {
 		e.EncodingMask = ExtensionObjectXML
