@@ -119,10 +119,10 @@ func (n *Node) Attribute(ctx context.Context, attrID ua.AttributeID) (*ua.Varian
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Results) == 0 {
-		// #188: we return StatusBadUnexpectedError because it is unclear, under what
-		// circumstances the server would return no error and no results in the response
-		return nil, ua.StatusBadUnexpectedError
+	// Part 4, 5.11.2.2: the size and order of the results match the size and
+	// order of the nodesToRead.
+	if err := checkResultCount(len(res.Results), 1); err != nil {
+		return nil, err
 	}
 	value := res.Results[0].Value
 	if res.Results[0].Status != ua.StatusOK {
@@ -140,6 +140,11 @@ func (n *Node) Attributes(ctx context.Context, attrID ...ua.AttributeID) ([]*ua.
 	}
 	res, err := n.c.Read(ctx, req)
 	if err != nil {
+		return nil, err
+	}
+	// Part 4, 5.11.2.2: the size and order of the results match the size and
+	// order of the nodesToRead, one per requested attribute.
+	if err := checkResultCount(len(res.Results), len(attrID)); err != nil {
 		return nil, err
 	}
 	return res.Results, nil
@@ -206,6 +211,11 @@ func (n *Node) References(ctx context.Context, refType uint32, dir ua.BrowseDire
 }
 
 func (n *Node) browseNext(ctx context.Context, results []*ua.BrowseResult) ([]*ua.ReferenceDescription, error) {
+	// Part 4, 5.7.3.2: the size and order of the results match the size and
+	// order of the nodesToBrowse.
+	if err := checkResultCount(len(results), 1); err != nil {
+		return nil, err
+	}
 	refs := results[0].References
 	for len(results[0].ContinuationPoint) > 0 {
 		req := &ua.BrowseNextRequest{
@@ -214,6 +224,11 @@ func (n *Node) browseNext(ctx context.Context, results []*ua.BrowseResult) ([]*u
 		}
 		resp, err := n.c.BrowseNext(ctx, req)
 		if err != nil {
+			return nil, err
+		}
+		// Part 4, 5.7.4.2: the size and order of the results match the size
+		// and order of the continuationPoints.
+		if err := checkResultCount(len(resp.Results), 1); err != nil {
 			return nil, err
 		}
 		results = resp.Results
@@ -247,8 +262,8 @@ func (n *Node) TranslateBrowsePathsToNodeIDs(ctx context.Context, pathNames []*u
 	var nodeID *ua.NodeID
 	err := n.c.Send(ctx, &req, func(i ua.Response) error {
 		if resp, ok := i.(*ua.TranslateBrowsePathsToNodeIDsResponse); ok {
-			if len(resp.Results) == 0 {
-				return ua.StatusBadUnexpectedError
+			if err := checkResultCount(len(resp.Results), 1); err != nil {
+				return err
 			}
 
 			if resp.Results[0].StatusCode != ua.StatusOK {

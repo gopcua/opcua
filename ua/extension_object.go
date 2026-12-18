@@ -36,6 +36,11 @@ type ExtensionObject struct {
 	EncodingMask uint8
 	TypeID       *ExpandedNodeID
 	Value        interface{}
+
+	// body is the undecoded binary body of an extension object whose type
+	// is not registered. It is empty when the body was decoded into Value.
+	// It is a string so that ExtensionObject stays comparable.
+	body string
 }
 
 func NewExtensionObject(value interface{}) *ExtensionObject {
@@ -47,8 +52,27 @@ func NewExtensionObject(value interface{}) *ExtensionObject {
 	return e
 }
 
+// Body returns the undecoded binary body of an extension object whose type
+// is not registered with RegisterExtensionObject, so that it can be decoded
+// by the caller. The bytes are the encoded structure without the type id,
+// encoding mask and length prefix. It returns nil for an extension object
+// that was decoded into Value, and for an empty one. It returns a copy, so
+// changing it does not change what Encode writes.
+func (e *ExtensionObject) Body() []byte {
+	if e.body == "" {
+		return nil
+	}
+	return []byte(e.body)
+}
+
 func (e *ExtensionObject) Decode(b []byte) (int, error) {
-	buf := NewBuffer(b)
+	return e.decode(b, 0)
+}
+
+// decode implements nestedDecoder.
+func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
+	buf := newBuffer(b, depth)
+	e.body = ""
 	e.TypeID = new(ExpandedNodeID)
 	buf.ReadStruct(e.TypeID)
 
@@ -62,7 +86,9 @@ func (e *ExtensionObject) Decode(b []byte) (int, error) {
 		return buf.Pos(), buf.Error()
 	}
 
-	body := NewBuffer(buf.ReadN(int(length)))
+	// the body is what the extension object holds, so it nests at the same
+	// depth instead of starting a new decode.
+	body := newBuffer(buf.ReadN(int(length)), buf.depth)
 	if buf.Error() != nil {
 		return buf.Pos(), buf.Error()
 	}
@@ -77,6 +103,9 @@ func (e *ExtensionObject) Decode(b []byte) (int, error) {
 	e.Value = eotypes.New(typeID)
 	if e.Value == nil {
 		debug.Printf("ua: unknown extension object %s", typeID)
+		// Keep the body so the caller can decode it. Converting to a string
+		// copies the bytes, so it does not alias the input.
+		e.body = string(body.Bytes())
 		return buf.Pos(), buf.Error()
 	}
 
@@ -96,7 +125,12 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 	}
 
 	body := NewBuffer(nil)
-	body.WriteStruct(e.Value)
+	if e.Value == nil && e.body != "" {
+		// Write the undecoded body back unchanged.
+		body.Write([]byte(e.body))
+	} else {
+		body.WriteStruct(e.Value)
+	}
 	if body.Error() != nil {
 		return nil, body.Error()
 	}

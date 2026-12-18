@@ -80,6 +80,31 @@ type Config struct {
 	// RequestTimeout is timeout duration for all synchronous requests over SecureChannel.
 	// If the Server doesn't respond within RequestTimeout time, Client returns StatusBadTimeout
 	RequestTimeout time.Duration
+
+	// OfferedSecurityPolicies maps each SecurityPolicyURI a server offers on
+	// its endpoints to the MessageSecurityModes it is offered with. A server
+	// channel accepts an OpenSecureChannel only with one of these pairs,
+	// answering a policy it does not offer with Bad_SecurityPolicyRejected and
+	// a mode it does not offer with that policy with Bad_SecurityModeRejected
+	// (OPC 10000-6 §6.7.4: "The Server shall return an error response as
+	// described in OPC 10000-4 if there are any errors with the parameters
+	// specified by the Client."). SecurityPolicy None with SecurityMode
+	// None is the exception: the discovery services shall not require
+	// message security (see server/service_handlers.go for the rule), so
+	// a server answers that pair even when it offers no None endpoint and
+	// then restricts the channel to the discovery services. A nil map
+	// accepts every pair the channel can decrypt; the client does not set
+	// it.
+	OfferedSecurityPolicies map[string][]ua.MessageSecurityMode
+
+	// ForceNonEmptyNonce makes the client send a random ClientNonce of 32
+	// bytes in the OpenSecureChannel request when the nonce of the security
+	// policy is empty, which is only the case for SecurityPolicy None.
+	//
+	// By default the ClientNonce is null under None, as OPC 10000-6 §6.7.4
+	// recommends. Some servers close the connection when they receive a null
+	// ClientNonce. See https://github.com/gopcua/opcua/issues/894.
+	ForceNonEmptyNonce bool
 }
 
 // SessionConfig is a set of common configurations used in Session.
