@@ -49,6 +49,10 @@
 // client's Hello is answered in both of this pair's stimuli; it passes
 // this row.
 
+// gopcua passes it since https://github.com/gopcua/opcua/pull/928, which
+// runs each handshake in its own goroutine; until then the row logged
+// its knownBug line.
+
 package server
 
 import (
@@ -58,10 +62,6 @@ import (
 )
 
 func TestHelloAnsweredAfterAClientResetsBeforeItsOwn(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the accept loop takes the read error of a client that reset before its Hello for a closed listener and returns, so no later client's Hello is answered (https://github.com/gopcua/opcua/pull/928)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -94,13 +94,6 @@ func TestHelloAnsweredAfterAClientResetsBeforeItsOwn(t *testing.T) {
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
 	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s", knownBug)
-	case answered && knownBug != "":
-		t.Errorf("this now passes (a later client's Hello was answered after a " +
-			"client reset before its own) - delete the knownBug constant, every arm " +
-			"that reads it, and anything only those arms used, in the commit that " +
-			"fixed it")
 	case answered:
 		t.Log("a later client's Hello was answered after a client reset before its own")
 	default:

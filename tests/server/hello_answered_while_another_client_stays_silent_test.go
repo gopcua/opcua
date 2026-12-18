@@ -49,6 +49,10 @@
 // client's Hello is answered in both of this pair's stimuli; it passes
 // this row.
 
+// gopcua passes it since https://github.com/gopcua/opcua/pull/928, which
+// runs each handshake in its own goroutine with a deadline; until then
+// the row logged its knownBug line.
+
 package server
 
 import (
@@ -58,10 +62,6 @@ import (
 )
 
 func TestHelloAnsweredWhileAnotherClientStaysSilent(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the server runs the UACP handshake inside its accept loop with no deadline, so a client that never sends its Hello stops every later client from connecting (https://github.com/gopcua/opcua/pull/928)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -96,13 +96,6 @@ func TestHelloAnsweredWhileAnotherClientStaysSilent(t *testing.T) {
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
 	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s", knownBug)
-	case answered && knownBug != "":
-		t.Errorf("this now passes (a later client's Hello was answered while " +
-			"another stayed silent) - delete the knownBug constant, every arm " +
-			"that reads it, and anything only those arms used, in the commit that " +
-			"fixed it")
 	case answered:
 		t.Log("a later client's Hello was answered while another client stayed silent")
 	default:
