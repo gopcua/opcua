@@ -26,6 +26,10 @@
 // a run that cannot be scored.
 //
 // No other stack was read for this row.
+//
+// gopcua passes it since this row's change: until it, a failure after the
+// secure channel opened went straight back to a new connection, and this
+// row measured thousands of attempts in its window on main.
 
 package reconnect
 
