@@ -591,12 +591,7 @@ func (c *Client) publishPaceInterval() time.Duration {
 
 	pace := time.Duration(0)
 	for _, s := range c.subs {
-		// paramsMu, not subMux: subMux guards the map, and ModifySubscription
-		// writes the revised fields under the subscription's paramsMu, so
-		// the read takes that lock too.
-		s.paramsMu.Lock()
-		i := s.RevisedPublishingInterval
-		s.paramsMu.Unlock()
+		i := s.RevisedParameters().PublishingInterval
 		if i <= 0 {
 			i = publishPaceMinInterval
 		}
