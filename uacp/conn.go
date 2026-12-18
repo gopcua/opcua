@@ -164,10 +164,8 @@ func Listen(ctx context.Context, endpoint string, ack *Acknowledge) (*Listener, 
 	}, nil
 }
 
-// Accept accepts the next incoming call and returns the new connection.
-//
-// The first param ctx is to be passed to monitor(), which monitors and handles
-// incoming messages automatically in another goroutine.
+// Accept accepts the next incoming call and returns the new connection. ctx is
+// not used.
 //
 // Accept runs the handshake before it returns, without a deadline, so a client
 // that connects and never sends Hello blocks it. A server that accepts in a loop
