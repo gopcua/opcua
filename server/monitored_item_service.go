@@ -124,14 +124,26 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 			val.Value = &ua.DataValue{}
 			val.Value.Status = ua.StatusBad
 			val.Value.EncodingMask |= ua.DataValueStatusCode
-			item.Sub.NotifyChannel <- val
+			notify(item.Sub, val)
 			continue
 		}
 		dv := ns.Attribute(n, item.Req.ItemToMonitor.AttributeID)
 		val.Value = dv
-		item.Sub.NotifyChannel <- val
+		notify(item.Sub, val)
 	}
 
+}
+
+// notify hands val to the subscription's background task, or drops it once that task has
+// returned.
+//
+// Once the task has returned, nothing reads NotifyChannel any more, so a plain
+// send would block forever.
+func notify(sub *Subscription, val *ua.MonitoredItemNotification) {
+	select {
+	case sub.NotifyChannel <- val:
+	case <-sub.done:
+	}
 }
 
 func (s *MonitoredItemService) NextID() uint32 {
@@ -185,6 +197,10 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	}
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 	if sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
 		return nil, errors.New("not your subscription, bro")
 	}
@@ -279,17 +295,24 @@ func (s *MonitoredItemService) SetMonitoringMode(sc *uasc.SecureChannel, r ua.Re
 	results := make([]ua.StatusCode, len(req.MonitoredItemIDs))
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 
+	// Part 4 §5.13.4.2: an unknown monitored item id reports
+	// Bad_MonitoredItemIdInvalid; the loop continues with the next id.
 	for i := range req.MonitoredItemIDs {
 		id := req.MonitoredItemIDs[i]
 		item, ok := s.Items[id]
 
-		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
-			results[i] = ua.StatusBadSessionIDInvalid
-		}
-
 		if !ok {
 			results[i] = ua.StatusBadMonitoredItemIDInvalid
+			continue
+		}
+
+		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
+			results[i] = ua.StatusBadSessionIDInvalid
 			continue
 		}
 		item.Mode = req.MonitoringMode
@@ -339,17 +362,25 @@ func (s *MonitoredItemService) DeleteMonitoredItems(sc *uasc.SecureChannel, r ua
 	defer s.Mu.Unlock()
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 
+	// Part 4 §5.13.6.2: an unknown monitored item id reports
+	// Bad_MonitoredItemIdInvalid; the loop continues with the next id.
 	results := make([]ua.StatusCode, len(req.MonitoredItemIDs))
 	for i := range req.MonitoredItemIDs {
 		id := req.MonitoredItemIDs[i]
 		item, ok := s.Items[id]
 		if !ok {
 			results[i] = ua.StatusBadMonitoredItemIDInvalid
+			continue
 		}
 
 		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
 			results[i] = ua.StatusBadSessionIDInvalid
+			continue
 		}
 
 		// this function gets the lock so we need to do it in the background so it can happen after our lock is released.

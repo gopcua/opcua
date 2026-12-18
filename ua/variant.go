@@ -15,6 +15,10 @@ import (
 var (
 	// MaxVariantArrayLength sets a limit on the number of elements in array
 	MaxVariantArrayLength = 0xffff
+
+	// MaxVariantArrayDimensions sets a limit on the number of dimensions of
+	// a multi-dimensional array. The default is 32.
+	MaxVariantArrayDimensions = 32
 )
 
 const (
@@ -116,7 +120,12 @@ func (m *Variant) Value() interface{} {
 
 // Decode implements the codec interface.
 func (m *Variant) Decode(b []byte) (int, error) {
-	buf := NewBuffer(b)
+	return m.decode(b, 0)
+}
+
+// decode implements nestedDecoder.
+func (m *Variant) decode(b []byte, depth int) (int, error) {
+	buf := newBuffer(b, depth)
 	m.mask = buf.ReadByte()
 
 	// a null value specifies that no other fields are encoded
@@ -125,9 +134,26 @@ func (m *Variant) Decode(b []byte) (int, error) {
 	}
 
 	// check the type
+	//
+	// OPC 10000-6 §5.2.2.16: "The built-in Type Ids 26 through 31 are not
+	// currently assigned but may be used in the future. Decoders shall
+	// accept these IDs, assume the Value contains a ByteString or an array
+	// of ByteStrings and pass both onto the application. Encoders shall not
+	// use these IDs." Like open62541, which normalizes these ids to
+	// ByteString and does not retain the original reserved id, gopcua
+	// decodes such a Variant as a ByteString rather than keeping the wire
+	// id, because a retained id would make a re-encode write an id the
+	// clause forbids encoders to use.
+	//
+	// A type id above 31 is invalid, and the decoder reports it wrapped in
+	// StatusBadDecodingError. That rule is gopcua's own; the clause says
+	// nothing about ids above the unassigned range.
+	if m.Type() >= 26 && m.Type() <= 31 {
+		m.mask = m.mask&0xc0 | byte(TypeIDByteString)
+	}
 	typ, ok := variantTypeIDToType[m.Type()]
 	if !ok {
-		return buf.Pos(), errors.Errorf("invalid type id: %d", m.Type())
+		return buf.Pos(), errors.Errorf("invalid type id %d: %w", m.Type(), StatusBadDecodingError)
 	}
 
 	// read single value and return
@@ -141,7 +167,7 @@ func (m *Variant) Decode(b []byte) (int, error) {
 
 	// read flattened array elements
 	n := int(m.arrayLength)
-	if n > MaxVariantArrayLength {
+	if n < -1 || n > MaxVariantArrayLength {
 		return buf.Pos(), StatusBadEncodingLimitsExceeded
 	}
 
@@ -172,6 +198,20 @@ func (m *Variant) Decode(b []byte) (int, error) {
 		if m.arrayDimensionsLength < 0 {
 			return buf.Pos(), StatusBadEncodingLimitsExceeded
 		}
+		// the number of dimensions is an implementation limit, see
+		// MaxVariantArrayDimensions
+		if int(m.arrayDimensionsLength) > MaxVariantArrayDimensions {
+			return buf.Pos(), StatusBadEncodingLimitsExceeded
+		}
+		// arrayDimensionsLength comes straight off the wire and sizes the
+		// allocation below. Each dimension is an Int32 on the wire, so a
+		// count larger than the remaining bytes divided by four can never
+		// be satisfied. Dividing the remaining bytes instead of multiplying
+		// the count avoids arithmetic on the untrusted value.
+		maxDimensionsInRemainingBytes := buf.Len() / 4
+		if int(m.arrayDimensionsLength) > maxDimensionsInRemainingBytes {
+			return buf.Pos(), StatusBadEncodingLimitsExceeded
+		}
 		m.arrayDimensions = make([]int32, m.arrayDimensionsLength)
 		for i := 0; i < int(m.arrayDimensionsLength); i++ {
 			m.arrayDimensions[i] = buf.ReadInt32()
@@ -190,13 +230,26 @@ func (m *Variant) Decode(b []byte) (int, error) {
 
 	// validate that the total number of elements
 	// matches the product of the array dimensions
+	//
+	// The product is accumulated in an int64 and the loop stops as soon as
+	// it exceeds the array length: an int32 product overflows for dimensions
+	// like [4, 1073741825] and wraps to the array length, accepting
+	// dimensions inconsistent with the array length. OPC 10000-6 §5.2.2.16
+	// requires the decoder to reject them. All dimensions are
+	// greater than zero and arrayLength is at most MaxVariantArrayLength,
+	// so the product never decreases and the int64 cannot overflow.
 	if m.arrayDimensionsLength > 0 {
-		count := int32(1)
+		count := int64(1)
 		for i := range m.arrayDimensions {
-			count *= m.arrayDimensions[i]
+			count *= int64(m.arrayDimensions[i])
+			if count > int64(m.arrayLength) {
+				break
+			}
 		}
-		if count != m.arrayLength {
-			return buf.Pos(), errUnbalancedSlice
+		// Inconsistent dimensions make the message malformed
+		// (OPC 10000-6 §5.2.2.16): Bad_DecodingError.
+		if count != int64(m.arrayLength) {
+			return buf.Pos(), StatusBadDecodingError
 		}
 	}
 
@@ -313,12 +366,10 @@ func (m *Variant) decodeValue(buf *Buffer) interface{} {
 		buf.ReadStruct(v)
 		return v
 	case TypeIDVariant:
-		// todo(fs): limit recursion depth to 100
 		v := new(Variant)
 		buf.ReadStruct(v)
 		return v
 	case TypeIDDiagnosticInfo:
-		// todo(fs): limit recursion depth to 100
 		v := new(DiagnosticInfo)
 		buf.ReadStruct(v)
 		return v
@@ -329,6 +380,11 @@ func (m *Variant) decodeValue(buf *Buffer) interface{} {
 
 // Encode implements the codec interface.
 func (m *Variant) Encode() ([]byte, error) {
+	if m == nil {
+		// A nil Variant encodes as the null Variant (empty encoding
+		// mask) instead of panicking on the nil receiver.
+		m = &Variant{}
+	}
 	buf := NewBuffer(nil)
 	buf.WriteByte(m.mask)
 
@@ -341,7 +397,9 @@ func (m *Variant) Encode() ([]byte, error) {
 		buf.WriteInt32(m.arrayLength)
 	}
 
-	m.encode(buf, reflect.ValueOf(m.value))
+	if err := m.encode(buf, reflect.ValueOf(m.value)); err != nil {
+		return nil, err
+	}
 
 	if m.Has(VariantArrayDimensions) {
 		buf.WriteInt32(m.arrayDimensionsLength)
@@ -354,18 +412,27 @@ func (m *Variant) Encode() ([]byte, error) {
 }
 
 // encode recursively writes the values to the buffer.
-func (m *Variant) encode(buf *Buffer, val reflect.Value) {
-	if val.Kind() != reflect.Slice || m.Type() == TypeIDByteString {
-		m.encodeValue(buf, val.Interface())
-		return
+func (m *Variant) encode(buf *Buffer, val reflect.Value) error {
+	// A scalar ByteString is itself a []byte, so for the ByteString type
+	// the slice check alone cannot tell a scalar value from an array of
+	// values: only a []byte is a single ByteString, any deeper slice
+	// holds elements (OPC 10000-6 §5.2.2.16, §5.2.2.7).
+	if val.Kind() != reflect.Slice ||
+		(m.Type() == TypeIDByteString && val.Type() == reflect.TypeOf([]byte{})) {
+		return m.encodeValue(buf, val.Interface())
 	}
 	for i := 0; i < val.Len(); i++ {
-		m.encode(buf, val.Index(i))
+		if err := m.encode(buf, val.Index(i)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// encodeValue writes a single value of the base type to the buffer.
-func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
+// encodeValue writes a single value of the base type to the buffer. A
+// value with no case below cannot be encoded, so it is reported as an
+// error instead of silently writing no bytes.
+func (m *Variant) encodeValue(buf *Buffer, v interface{}) error {
 	switch x := v.(type) {
 	case bool:
 		buf.WriteBool(x)
@@ -417,11 +484,18 @@ func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
 		buf.WriteStruct(x)
 	case *DiagnosticInfo:
 		buf.WriteStruct(x)
+	default:
+		return errors.Errorf("invalid variant value type %T", v)
 	}
+	return nil
 }
 
 // errUnbalancedSlice indicates a multi-dimensional array has different
 // number of elements on the same level.
+//
+// It is an encode-side error only: sliceDim returns it when a Go value
+// cannot be encoded as a consistent multi-dimensional array. The decode
+// side reports the same defect as StatusBadDecodingError.
 var errUnbalancedSlice = errors.New("unbalanced multi-dimensional array")
 
 // sliceDim determines the element type, dimensions and the total length
@@ -461,8 +535,10 @@ func sliceDim(val reflect.Value) (typ reflect.Type, dim []int32, count int32, er
 		return val.Type().Elem(), append([]int32{0}, dim...), 0, nil
 	}
 
-	// check that inner slices all have the same length
-	if val.Index(0).Kind() == reflect.Slice {
+	// check that inner slices all have the same length. A []byte element
+	// is a ByteString value with a length of its own, not a further
+	// dimension.
+	if val.Index(0).Kind() == reflect.Slice && val.Index(0).Type() != reflect.TypeOf([]byte{}) {
 		for i := 0; i < val.Len(); i++ {
 			if val.Index(i).Len() != val.Index(0).Len() {
 				return nil, nil, 0, errUnbalancedSlice

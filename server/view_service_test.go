@@ -204,3 +204,26 @@ func TestBrowseNextRejectsZeroMaxRefs(t *testing.T) {
 	require.Equal(t, ua.StatusBadContinuationPointInvalid, res.StatusCode)
 	require.Empty(t, res.ContinuationPoint, "must not return a continuation point that would re-loop")
 }
+
+// TestSuitableRefTypeWithoutSubtypes checks that reference types are only
+// matched by subtype when IncludeSubtypes is true. Previously the index-based
+// delete loop kept deleting the same slot until the slice ran out of bounds
+// and panicked, and even the fixed filter still matched subtypes with
+// IncludeSubtypes=false.
+func TestSuitableRefTypeWithoutSubtypes(t *testing.T) {
+	s := New()
+
+	references := ua.NewNumericNodeID(0, id.References)
+	hasSubtype := ua.NewNumericNodeID(0, id.HasSubtype)
+
+	require.NotPanics(t, func() {
+		require.False(t, suitableRefType(s, references, hasSubtype, false),
+			"HasSubtype must not match when subtypes are excluded")
+	})
+	require.True(t, suitableRefType(s, references, hasSubtype, true),
+		"HasSubtype must match when subtypes are included")
+	require.True(t, suitableRefType(s, references, references, false),
+		"exact reference type must always match")
+	require.False(t, suitableRefType(s, references, ua.NewNumericNodeID(0, id.HierarchicalReferences), false),
+		"other subtypes must not match when subtypes are excluded")
+}
