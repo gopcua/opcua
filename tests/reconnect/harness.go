@@ -1143,10 +1143,15 @@ func (s *server) drop() {
 
 // heldPublish is one Publish the server is holding under
 // HeldPublishOnCommand: the send onto the connection it arrived on and its
-// request handle, which the ServiceFault that answers it has to carry.
+// request handle, which the ServiceFault that answers it has to carry. hint
+// is the timeoutHint the Publish carried, in milliseconds, and arrived is
+// when the server captured it, so a row can check the hint the way
+// OPC 10000-4 §7.32 has a server check it.
 type heldPublish struct {
-	send   func(ua.Response)
-	handle uint32
+	send    func(ua.Response)
+	handle  uint32
+	hint    uint32
+	arrived time.Time
 }
 
 // captureHeldPublish keeps what answering a Publish this server holds
@@ -1159,14 +1164,14 @@ type heldPublish struct {
 // before the command fired but that reaches this capture after it gets the
 // fault then and there, because nothing would ever answer a hold taken
 // once the command has gone out.
-func (s *server) captureHeldPublish(send func(ua.Response), handle uint32) {
+func (s *server) captureHeldPublish(send func(ua.Response), handle, hint uint32) {
 	s.heldMu.Lock()
 	defer s.heldMu.Unlock()
 	if s.heldFired {
 		go send(newServiceFault(handle, s.firedStatus))
 		return
 	}
-	s.held = append(s.held, heldPublish{send: send, handle: handle})
+	s.held = append(s.held, heldPublish{send: send, handle: handle, hint: hint, arrived: time.Now()})
 }
 
 // answerHeldPublish answers every Publish the server is holding with a
@@ -1322,7 +1327,8 @@ func (s *server) serve(ctx context.Context, connID int, c *uacp.Conn) {
 			// the test answers later with answerHeldPublish, so keep what
 			// answering each of them needs.
 			if _, isPublish := req.(*ua.PublishRequest); isPublish && s.opts.HeldPublishOnCommand {
-				s.captureHeldPublish(func(r ua.Response) { send(msg.RequestID, r) }, req.Header().RequestHandle)
+				s.captureHeldPublish(func(r ua.Response) { send(msg.RequestID, r) },
+					req.Header().RequestHandle, req.Header().TimeoutHint)
 			}
 			continue
 		}

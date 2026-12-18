@@ -19,6 +19,9 @@
 // answered idle Publishes 309 to 314 s after they were sent.
 //
 // The neighbouring rows.
+// notification_answered_within_the_timeout_hint_arrives_test.go answers the
+// same late Publish from a server that checks the Publish's timeoutHint, so
+// it scores the hint the client declares as well as how long it waits.
 // data_resumes_after_late_bad_no_subscription_test.go also answers a held
 // Publish on command, with a ServiceFault; this row answers it with a
 // notification, and times the answer against the keep-alive period instead
@@ -33,8 +36,8 @@
 // of it. Against a client whose timeoutHint is one and a half keep-alive
 // periods that answer is inside the hint, so the scored run is one a
 // conforming server produces. The client's RequestTimeout is below the
-// keep-alive period, so the keep-alive sets the client's Publish timeout. See
-// harness.go.
+// keep-alive period, so the keep-alive sets the client's Publish timeout.
+// See harness.go.
 //
 // The row asserts the outcome: the notification in the late answer reached
 // the application's own callback. It does not ask how long the client waits,
