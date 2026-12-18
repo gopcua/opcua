@@ -48,10 +48,10 @@ It is nearer to reachable than the rest.
 **The keep-alive item is the library's, unlike the two below.** `publishTimeout` in
 `subscription.go` already computes the interval a keep-alive is expected within, and `publish` in
 `client_sub.go` answers the timeout that produces with *ignore and continue the loop*, so the
-signal is built and discarded inside gopcua; none of it is the application's to choose. What the
-harness lacks is a run that stops answering without closing the transport. The fixture already
-withholds Publish responses, so the silence is there; what is not is a scenario that stalls instead
-of dropping, and a `runRecord` whose readings are not all anchored on `DropAt` and `DropConn`.
+signal is built and discarded inside gopcua; none of it is the application's to choose. The two
+`notification_answered_*` rows already stall a Publish without dropping the connection, but they
+answer it in the end. What the harness still lacks is a run that stays silent long enough for the
+client's keep-alive monitoring to act.
 
 **Two of these are mis-addressed, not merely blocked.** What to monitor is
 the application's choice, not the library's, and gopcua keeps no value cache. So

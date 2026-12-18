@@ -483,10 +483,14 @@ func (s *Subscription) RevisedParameters() RevisedSubscriptionParameters {
 
 func (s *Subscription) publishTimeout() time.Duration {
 	revised := s.RevisedParameters()
-	timeout := time.Duration(revised.MaxKeepAliveCount) * revised.PublishingInterval // expected keepalive interval
-	if timeout > uasc.MaxTimeout {
+	keepAlive := time.Duration(revised.MaxKeepAliveCount) * revised.PublishingInterval
+	// The timeout below is one and a half keep-alive periods, so this cap
+	// keeps it, and the timeoutHint the Publish carries, within MaxTimeout.
+	if keepAlive > uasc.MaxTimeout/3*2 {
 		return uasc.MaxTimeout
 	}
+	// Half a keep-alive period of headroom, so an answer the server sends late is still received.
+	timeout := keepAlive + keepAlive/2
 	if requestTimeout := s.c.RequestTimeout(); timeout < requestTimeout {
 		return requestTimeout
 	}
