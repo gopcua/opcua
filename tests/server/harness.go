@@ -416,3 +416,16 @@ func browseRefs(c *opcua.Client, node, refType *ua.NodeID, includeSubtypes bool)
 	}
 	return resp.Results[0].References, ""
 }
+
+// excerpt trims a child's output to a size a failure line can carry,
+// keeping the head and the tail: a race report or a panic sits near the
+// head of a child's output and the child's own failure line prints last,
+// so trimming cannot hide either.
+func excerpt(out string) string {
+	const half = 1000
+	out = strings.TrimSpace(out)
+	if len(out) <= 2*half {
+		return out
+	}
+	return out[:half] + "..." + out[len(out)-half:]
+}

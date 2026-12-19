@@ -655,7 +655,7 @@ func (s *SecureChannel) Receive(ctx context.Context) *MessageBody {
 			// and subsequently remove it and the TypeID from all service
 			// structs and tests. We also need to add a deadline to all
 			// handlers and check them periodically to time them out.
-			_, body, err := ua.DecodeService(b)
+			_, body, err := decodeService(b)
 			if err != nil {
 				msg.Err = err
 				// An OPN whose chunk was valid but whose body is not
@@ -1844,7 +1844,11 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	return resp, nil
 }
 
-func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channelInstance, reqID uint32, m *Message, body any) (int, error) {
+// writeMessageChunks encodes m and writes its chunks. seq is the sequence
+// counter before newMessage drew m's first number; it is put back when the
+// send fails before any byte reached the connection, so the next message
+// does not leave a gap the peer refuses. The caller must hold sendMu.
+func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channelInstance, reqID uint32, seq uint32, m *Message, body any) (int, error) {
 	// Large service payloads may exceed a single UASC message body. Encode the
 	// full logical message up front, then stream each chunk in sequence while the
 	// caller holds the channel-instance lock.
@@ -1854,19 +1858,21 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 	// These limits are already enforced on the receive path (see the chunk-count
 	// and message-size checks in Receive) but not on send (OPC UA Part 6 §6.7.2;
 	// cf. open62541 adjustCheckMessageLimitsSym, .NET MessageLimitsExceeded).
-	chunks, err := m.EncodeChunks(instance.maxBodySize)
-	if err != nil {
-		return 0, err
-	}
-
 	var bytesSent int
 	// See sendAsyncWithTimeout: a message cut off on the wire breaks the
 	// framing of the connection.
 	fail := func(written bool, err error) (int, error) {
 		if written {
 			s.abortPartialMessage(reqID, err)
+		} else {
+			s.sendSequenceNumber = seq
 		}
 		return bytesSent, err
+	}
+
+	chunks, err := m.EncodeChunks(instance.maxBodySize)
+	if err != nil {
+		return fail(false, err)
 	}
 
 	for i, chunk := range chunks {
@@ -1940,8 +1946,9 @@ func (s *SecureChannel) SendMsgWithContext(ctx context.Context, instance *channe
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
+	seq := s.sendSequenceNumber
 	m := instance.newMessage(resp, typeID, reqID)
-	if _, err := s.writeMessageChunks(ctx, instance, reqID, m, resp); err != nil {
+	if _, err := s.writeMessageChunks(ctx, instance, reqID, seq, m, resp); err != nil {
 		return err
 	}
 
@@ -1970,8 +1977,9 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
+	seq := s.sendSequenceNumber
 	m := instance.newMessage(resp, typeID, reqID)
-	if _, err := s.writeMessageChunks(ctx, instance, reqID, m, resp); err != nil {
+	if _, err := s.writeMessageChunks(ctx, instance, reqID, seq, m, resp); err != nil {
 		return err
 	}
 
