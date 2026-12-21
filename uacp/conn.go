@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,7 +27,26 @@ const (
 	DefaultSendBufSize    = 0xffff
 	DefaultMaxChunkCount  = 512
 	DefaultMaxMessageSize = 2 * MB
+
+	// minLargeAckBufSize and minSmallAckBufSize are the floors OPC 10000-6
+	// §7.1.2.4 Table 75 sets under the buffer sizes of an Acknowledge,
+	// computed from the matching size of the Hello: "Shall be at least 8192
+	// bytes if the SendBufferSize requested in the Hello Message is >= 8192
+	// bytes. Shall be at least 1024 bytes otherwise."
+	minLargeAckBufSize = 8192
+	minSmallAckBufSize = 1024
 )
+
+// minAckBufSize returns the floor set under an Acknowledge's buffer
+// sizes for the matching buffer size the Hello requested: the
+// Acknowledge's ReceiveBufferSize answers the Hello's SendBufferSize,
+// and its SendBufferSize answers the Hello's ReceiveBufferSize.
+func minAckBufSize(helloBufSize uint32) uint32 {
+	if helloBufSize >= minLargeAckBufSize {
+		return minLargeAckBufSize
+	}
+	return minSmallAckBufSize
+}
 
 var (
 	// DefaultClientACK is the ACK handshake message sent to the server
@@ -56,6 +76,21 @@ func nextid() uint32 {
 	return atomic.AddUint32(&connid, 1)
 }
 
+// PreResolver translates an endpoint's host name to IP addresses before the
+// dialer falls back to DNS, for hosts that DNS cannot resolve.
+//
+// LookupIPAddr returns the addresses to dial, in order, or nil and a nil
+// error for a host it does not know, which leaves the host to DNS. An error
+// fails the dial, and DNS is not tried. The dialer does not call it for
+// hosts that are IP addresses.
+//
+// LookupIPAddr must honour ctx, which carries the dial timeout, and must be
+// safe for concurrent use: a client calls it on every dial, including
+// reconnects.
+type PreResolver interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
 // Dialer establishes a connection to an endpoint.
 type Dialer struct {
 	// Dialer establishes the TCP connection. Defaults to net.Dialer.
@@ -64,12 +99,21 @@ type Dialer struct {
 	// ClientACK defines the connection parameters requested by the client.
 	// Defaults to DefaultClientACK.
 	ClientACK *Acknowledge
+
+	// PreResolver, if set, translates the endpoint's host name to IP
+	// addresses before DNS is used.
+	PreResolver PreResolver
 }
 
 func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 	debug.Printf("uacp: connecting to %s", endpoint)
 
-	_, raddr, err := ResolveEndpoint(ctx, endpoint)
+	// Dial the host as written, not one address resolved up front: for a
+	// name, net.Dialer tries every address it resolves to, in order, so a
+	// name whose first address does not answer (localhost resolving to an
+	// IPv6 ::1 the server does not listen on) still reaches the server on
+	// the next one.
+	_, raddr, err := parseEndpoint(endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -77,10 +121,9 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 	dl := d.Dialer
 	if dl == nil {
 		dl = &net.Dialer{}
-
 	}
 
-	c, err := dl.DialContext(ctx, "tcp", raddr.Host)
+	c, err := d.dialTCP(ctx, dl, raddr.Hostname(), raddr.Port())
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +141,38 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+// dialTCP dials host:port. If a PreResolver knows the host, it dials the
+// addresses it returns, in order, until one answers.
+func (d *Dialer) dialTCP(ctx context.Context, dl *net.Dialer, host, port string) (net.Conn, error) {
+	if _, err := netip.ParseAddr(host); d.PreResolver == nil || err == nil {
+		return dl.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	}
+
+	// The dial timeout covers the lookup and every address tried after it.
+	if dl.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dl.Timeout)
+		defer cancel()
+	}
+
+	addrs, err := d.PreResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, errors.Errorf("pre-resolver failed for %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return dl.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	}
+
+	for _, a := range addrs {
+		var c net.Conn
+		c, err = dl.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port))
+		if err == nil {
+			return c, nil
+		}
+	}
+	return nil, err
 }
 
 // Dial uses the default dialer to establish a connection to the endpoint
@@ -141,19 +216,53 @@ func Listen(ctx context.Context, endpoint string, ack *Acknowledge) (*Listener, 
 	}, nil
 }
 
-// Accept accepts the next incoming call and returns the new connection.
+// Accept accepts the next incoming call and returns the new connection. ctx is
+// not used.
 //
-// The first param ctx is to be passed to monitor(), which monitors and handles
-// incoming messages automatically in another goroutine.
+// Accept runs the handshake before it returns, without a deadline, so a client
+// that connects and never sends Hello blocks it. A server that accepts in a loop
+// should use AcceptTCP and Handshake instead.
 func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 	c, err := l.l.AcceptTCP()
 	if err != nil {
 		return nil, err
 	}
+	return l.Handshake(c, 0)
+}
+
+// AcceptTCP waits for the next TCP connection and returns it without running
+// the UACP handshake. Handshake completes it.
+//
+// Splitting the two lets a server handshake each connection in its own
+// goroutine: a slow or silent client then cannot stall the accept loop, and a
+// failed handshake is an error of that one connection, not of the listener. An
+// error from AcceptTCP that wraps net.ErrClosed means the listener was closed.
+func (l *Listener) AcceptTCP() (*net.TCPConn, error) {
+	return l.l.AcceptTCP()
+}
+
+// Handshake runs the server side of the UACP handshake on c, which AcceptTCP
+// returned, and returns the established connection. A timeout greater than zero
+// bounds the handshake. c is closed when the handshake fails.
+func (l *Listener) Handshake(c *net.TCPConn, timeout time.Duration) (*Conn, error) {
+	if timeout > 0 {
+		if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
 	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack}
 	if err := conn.srvhandshake(l.endpoint); err != nil {
 		c.Close()
 		return nil, err
+	}
+	if timeout > 0 {
+		// The handshake may have replaced the connection (ReverseHello), so
+		// clear the deadline on the one it ended with.
+		if err := conn.TCPConn.SetDeadline(time.Time{}); err != nil {
+			conn.TCPConn.Close()
+			return nil, err
+		}
 	}
 	return conn, nil
 }
@@ -222,7 +331,26 @@ func (c *Conn) close() error {
 	return c.TCPConn.Close()
 }
 
+// Handshake sends Hello and waits for Acknowledge, bounded by ctx: by its
+// deadline, and by its cancellation. The reconnect monitor dials with a
+// ctx that is cancelled on Client.Close but has no deadline; a server that
+// accepts the TCP connection and never answers Hello would otherwise hold
+// the read — and the monitor goroutine and its socket — past Close.
 func (c *Conn) Handshake(ctx context.Context, endpoint string) error {
+	stop := context.AfterFunc(ctx, func() {
+		// A deadline in the past unblocks the pending read or write.
+		_ = c.SetDeadline(time.Unix(1, 0))
+	})
+	err := c.handshake(ctx, endpoint)
+	if !stop() {
+		// ctx ended during the exchange. Whatever it returned, the
+		// connection's deadline is now in the past: report why.
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c *Conn) handshake(ctx context.Context, endpoint string) error {
 	hel := &Hello{
 		Version:        c.ack.Version,
 		ReceiveBufSize: c.ack.ReceiveBufSize,
@@ -259,6 +387,20 @@ func (c *Conn) Handshake(ctx context.Context, endpoint string) error {
 		if ack.Version != 0 {
 			return errors.Errorf("uacp: invalid version %d", ack.Version)
 		}
+		// Refuse buffer sizes below the floor minAckBufSize returns for
+		// this Hello, the same way a wrong protocol version is refused
+		// above. Below the floor the buffer Receive allocates from this
+		// field cannot hold the 8-byte UACP header, and the first read
+		// panics; clamping is for sizes that still work, and this one does
+		// not, so the handshake refuses the Acknowledge.
+		if min := minAckBufSize(hel.SendBufSize); ack.ReceiveBufSize < min {
+			debug.Printf("uacp %d: server receive buffer %d is below the %d byte minimum of the HEL send buffer %d", c.id, ack.ReceiveBufSize, min, hel.SendBufSize)
+			return errors.Errorf("uacp: server receive buffer %d is below the %d byte minimum OPC 10000-6 §7.1.2.4 requires for a Hello send buffer of %d bytes", ack.ReceiveBufSize, min, hel.SendBufSize)
+		}
+		if min := minAckBufSize(hel.ReceiveBufSize); ack.SendBufSize < min {
+			debug.Printf("uacp %d: server send buffer %d is below the %d byte minimum of the HEL receive buffer %d", c.id, ack.SendBufSize, min, hel.ReceiveBufSize)
+			return errors.Errorf("uacp: server send buffer %d is below the %d byte minimum OPC 10000-6 §7.1.2.4 requires for a Hello receive buffer of %d bytes", ack.SendBufSize, min, hel.ReceiveBufSize)
+		}
 		if ack.MaxChunkCount == 0 {
 			ack.MaxChunkCount = DefaultMaxChunkCount
 			debug.Printf("uacp %d: server has no chunk limit. Using %d", c.id, ack.MaxChunkCount)
@@ -266,6 +408,33 @@ func (c *Conn) Handshake(ctx context.Context, endpoint string) error {
 		if ack.MaxMessageSize == 0 {
 			ack.MaxMessageSize = DefaultMaxMessageSize
 			debug.Printf("uacp %d: server has no message size limit. Using %d", c.id, ack.MaxMessageSize)
+		}
+		// Receive allocates ReceiveBufSize bytes for every chunk, before it
+		// reads a header, so the buffer must not grow past what the Hello
+		// offered to receive: OPC 10000-6 §7.1.2.4 has the server answer
+		// with buffer sizes "not larger than" the matching sizes in the
+		// Hello, and the Hello's ReceiveBufferSize is the largest
+		// MessageChunk "that the sender can receive". But a server can
+		// answer with a larger buffer than offered and then send chunks
+		// that size (opc-plc answers 8192 to an offer of 4096), and 8192
+		// bytes is the smallest buffer OPC 10000-6 §7.1.2.4 lets a UACP
+		// endpoint have, so clamp to the offer, never below that.
+		recvBufSize := max(hel.ReceiveBufSize, minLargeAckBufSize)
+		if ack.ReceiveBufSize > recvBufSize {
+			debug.Printf("uacp %d: server receive buffer %d exceeds the %d bytes offered in HEL. Using %d", c.id, ack.ReceiveBufSize, recvBufSize, recvBufSize)
+			ack.ReceiveBufSize = recvBufSize
+		}
+		// The chunks the client sends are sized from this field too, by
+		// uasc's SetMaximumBodySize(int(SendBufSize())), and OPC 10000-6
+		// §7.1.2.4 bounds it the same way as the receive buffer above: the
+		// Acknowledge's SendBufferSize "shall not be larger than the
+		// ReceiveBufferSize requested in the Hello Message". Clamp it to the
+		// receive buffer the Hello offered, as above: a server that follows
+		// the spec sees no change, and on a 32-bit platform a size with the
+		// top bit set would not even fit the int it is handed to there.
+		if ack.SendBufSize > hel.ReceiveBufSize {
+			debug.Printf("uacp %d: server send buffer %d exceeds the %d bytes offered in HEL. Using %d", c.id, ack.SendBufSize, hel.ReceiveBufSize, hel.ReceiveBufSize)
+			ack.SendBufSize = hel.ReceiveBufSize
 		}
 		c.ack = ack
 		debug.Printf("uacp %d: recv %#v", c.id, ack)

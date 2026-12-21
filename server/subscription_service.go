@@ -2,12 +2,36 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sync"
 	"time"
 
+	"github.com/gopcua/opcua/errors"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
 )
+
+const (
+	// fastest publishing interval the server supports, in ms
+	minPublishingInterval = 1.0
+	// slowest publishing interval the server supports, in ms
+	maxPublishingInterval = float64(math.MaxInt64 / int64(time.Millisecond))
+)
+
+// revisePublishingInterval returns the publishing interval the server will
+// use, in ms. Values the publishing ticker cannot represent (0, negative,
+// NaN, sub-ms, overflow) are revised to the nearest supported interval; see
+// OPC 10000-4 §5.14.2.2.
+func revisePublishingInterval(requested float64) float64 {
+	if math.IsNaN(requested) || requested < minPublishingInterval {
+		return minPublishingInterval
+	}
+	if requested > maxPublishingInterval {
+		return maxPublishingInterval
+	}
+	return requested
+}
 
 // SubscriptionService implements the Subscription Service Set.
 //
@@ -17,21 +41,38 @@ type SubscriptionService struct {
 	// pub sub stuff
 	Mu   sync.Mutex
 	Subs map[uint32]*Subscription
+
+	// id is the last subscription id handed out. OPC 10000-4 §5.14.2
+	// requires the SubscriptionId to be unique on the server, so the
+	// counter only grows and an id is never handed out twice.
+	id uint32
 }
 
 // get rid of all references to a subscription and all monitored items that are pointed at this subscription.
 func (s *SubscriptionService) DeleteSubscription(id uint32) {
+	s.deleteSubscription(id, nil)
+}
+
+// deleteSubscription removes the subscription registered under id together
+// with its monitored items. A subscription that removes itself passes its own
+// pointer and is then only removed while it is still the one registered
+// under id, so its expiry cannot take a newer subscription with it
+// (OPC 10000-4 §5.14.2).
+func (s *SubscriptionService) deleteSubscription(id uint32, sub *Subscription) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	sub, ok := s.Subs[id]
-	if ok {
-		sub.Mu.Lock()
-		if sub.running {
-			sub.running = false
-			close(sub.shutdown)
+	cur, ok := s.Subs[id]
+	if !ok || (sub != nil && cur != sub) {
+		return
+	}
+	if cur != nil {
+		cur.Mu.Lock()
+		if cur.running {
+			cur.running = false
+			close(cur.shutdown)
 		}
-		sub.Mu.Unlock()
+		cur.Mu.Unlock()
 	}
 
 	delete(s.Subs, id)
@@ -39,6 +80,34 @@ func (s *SubscriptionService) DeleteSubscription(id uint32) {
 	// ask the monitored item service to purge out any items that use this subscription
 	s.srv.MonitoredItemService.DeleteSub(id)
 
+}
+
+// nextID returns the next free subscription id. Callers hold s.Mu.
+// OPC 10000-4 §5.14.2: the SubscriptionId is unique on the server, so the
+// counter only grows; 0 is never handed out and, should the counter wrap,
+// so is any id that is still in use.
+func (s *SubscriptionService) nextID() uint32 {
+	for {
+		s.id++
+		if s.id == 0 {
+			s.id = 1
+		}
+		if _, ok := s.Subs[s.id]; !ok {
+			return s.id
+		}
+	}
+}
+
+// hasSubscriptions reports whether the session owns at least one subscription.
+func (s *SubscriptionService) hasSubscriptions(session *session) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	for _, sub := range s.Subs {
+		if sub.Session == session {
+			return true
+		}
+	}
+	return false
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
@@ -55,7 +124,13 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	newsubid := uint32(len(s.Subs)) + 1
+	// Part 4 §7.32: the authenticationToken must name an existing session.
+	session := s.srv.Session(r.Header())
+	if session == nil {
+		return nil, ua.StatusBadSessionIDInvalid
+	}
+
+	newsubid := s.nextID()
 
 	if s.srv.cfg.logger != nil {
 		s.srv.cfg.logger.Info("New Sub %d for %v", newsubid, sc.RemoteAddr())
@@ -63,10 +138,10 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 
 	sub := NewSubscription()
 	sub.srv = s
-	sub.Session = s.srv.Session(r.Header())
+	sub.Session = session
 	sub.Channel = sc
 	sub.ID = newsubid
-	sub.RevisedPublishingInterval = req.RequestedPublishingInterval
+	sub.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	sub.RevisedLifetimeCount = req.RequestedLifetimeCount
 	sub.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
 
@@ -84,7 +159,7 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 			AdditionalHeader:   ua.NewExtensionObject(nil),
 		},
 		SubscriptionID:            uint32(newsubid),
-		RevisedPublishingInterval: req.RequestedPublishingInterval,
+		RevisedPublishingInterval: sub.RevisedPublishingInterval,
 		RevisedLifetimeCount:      req.RequestedLifetimeCount,
 		RevisedMaxKeepAliveCount:  req.RequestedMaxKeepAliveCount,
 	}
@@ -158,8 +233,20 @@ func (s *SubscriptionService) Publish(sc *uasc.SecureChannel, r ua.Request, reqI
 		return response, nil
 	}
 
+	// Part 4, 5.14.5: a session without subscriptions gets Bad_NoSubscription
+	// right away. Queueing the request would leave the client waiting forever.
+	if !s.hasSubscriptions(session) {
+		return &ua.PublishResponse{
+			ResponseHeader:           responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadNoSubscription),
+			NotificationMessage:      &ua.NotificationMessage{NotificationData: []*ua.ExtensionObject{}},
+			AvailableSequenceNumbers: []uint32{},
+			Results:                  []ua.StatusCode{},
+			DiagnosticInfos:          []*ua.DiagnosticInfo{},
+		}, nil
+	}
+
 	select {
-	case session.PublishRequests <- PubReq{Req: req, ID: reqID}:
+	case session.PublishRequests <- PubReq{Req: req, ID: reqID, channel: sc}:
 	default:
 		if s.srv.cfg.logger != nil {
 			s.srv.cfg.logger.Warn("Too many publish reqs.")
@@ -209,6 +296,10 @@ func (s *SubscriptionService) DeleteSubscriptions(sc *uasc.SecureChannel, r ua.R
 		return nil, err
 	}
 	session := s.srv.Session(req.Header())
+	if session == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -254,6 +345,20 @@ type PubReq struct {
 
 	// The request ID (from the header) of the publish request.  This has to be used when replying.
 	ID uint32
+
+	// The secure channel the publish request arrived on. The response has to
+	// go back on this channel: a client that lost its connection re-activates
+	// the session on a new secure channel and keeps publishing from there, while
+	// the subscription was created on the old, now dead, channel.
+	channel *uasc.SecureChannel
+}
+
+// channelFor returns the secure channel a publish response has to be sent on.
+func (s *Subscription) channelFor(pubreq PubReq) *uasc.SecureChannel {
+	if pubreq.channel != nil {
+		return pubreq.channel
+	}
+	return s.Channel
 }
 
 // This is the type that with its run() function will work in the bakground fullfilling subscription
@@ -282,6 +387,10 @@ type Subscription struct {
 	Mu       sync.Mutex
 	running  bool
 	shutdown chan struct{}
+
+	// done is closed when the background task returns. The task is the only reader of
+	// NotifyChannel, so once done is closed a send on NotifyChannel can never complete.
+	done chan struct{}
 }
 
 func NewSubscription() *Subscription {
@@ -290,11 +399,12 @@ func NewSubscription() *Subscription {
 		NotifyChannel: make(chan *ua.MonitoredItemNotification, 100),
 		ModifyChannel: make(chan *ua.ModifySubscriptionRequest, 2),
 		shutdown:      make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 }
 
 func (s *Subscription) Update(req *ua.ModifySubscriptionRequest) {
-	s.RevisedPublishingInterval = req.RequestedPublishingInterval
+	s.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	s.RevisedLifetimeCount = req.RequestedLifetimeCount
 	s.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
 }
@@ -329,11 +439,7 @@ func (s *Subscription) keepalive(pubreq PubReq) error {
 		Results:                  []ua.StatusCode{},
 		DiagnosticInfos:          []*ua.DiagnosticInfo{},
 	}
-	err := s.Channel.SendResponseWithContext(context.Background(), pubreq.ID, response)
-	if err != nil {
-		return err
-	}
-	return nil
+	return s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response)
 }
 
 // this function should be run as a go-routine and will handle sending data out
@@ -345,8 +451,11 @@ func (s *Subscription) run() {
 		if s.srv.srv.cfg.logger != nil {
 			s.srv.srv.cfg.logger.Info("Subscription %d shutting down.", s.ID)
 		}
-		s.srv.DeleteSubscription(s.ID)
+		s.srv.deleteSubscription(s.ID, s)
 	}()
+	// Deferred after the cleanup above so it runs first: senders blocked on NotifyChannel must be
+	// released before DeleteSubscription waits for the monitored item service lock they hold.
+	defer close(s.done)
 
 	keepalive_counter := 0
 	lifetime_counter := 0
@@ -366,9 +475,12 @@ func (s *Subscription) run() {
 	// get a publish request, we'll continue to count intervals without a publish request.
 	//
 	// In L0 and L2, If we get to the lifetime count without a publish request, we'll kill the subscription.
+
+	// notifications collected for the next publish response. The queue is only
+	// reset after a response was actually sent: if the send fails the data is
+	// kept for the next publish request.
+	publishQueue := make(map[uint32]*ua.MonitoredItemNotification)
 	for {
-		// we don't need to do anything if we don't have at least one thing to publish so lets get that first
-		publishQueue := make(map[uint32]*ua.MonitoredItemNotification)
 
 		// Collect notifications until our publication interval is ready
 	L0:
@@ -387,12 +499,13 @@ func (s *Subscription) run() {
 						keepalive_counter = 0
 						select {
 						case pubreq := <-s.Session.PublishRequests:
-							err := s.keepalive(pubreq)
-							if err != nil {
+							// A send error only means this publish request cannot be answered
+							// (its channel is gone). The subscription belongs to the session,
+							// not to the channel: it only expires via the lifetime counter.
+							if err := s.keepalive(pubreq); err != nil {
 								if s.srv.srv.cfg.logger != nil {
 									s.srv.srv.cfg.logger.Warn("problem sending keepalive to subscription #%d: %v", s.ID, err)
 								}
-								return
 							}
 						default:
 							lifetime_counter++
@@ -493,17 +606,39 @@ func (s *Subscription) run() {
 			Results:                  []ua.StatusCode{},
 			DiagnosticInfos:          []*ua.DiagnosticInfo{},
 		}
-		err := s.Channel.SendResponseWithContext(context.Background(), pubreq.ID, response)
-		if err != nil {
-			if s.srv.srv.cfg.logger != nil {
-				s.srv.srv.cfg.logger.Error("problem sending channel response: %v", err)
-				s.srv.srv.cfg.logger.Error("Killing subscription %d", s.ID)
+		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil {
+			// Either way the sequence number goes back, so the client sees
+			// no gap.
+			s.SequenceID--
+			if s.SequenceID == 0 {
+				s.SequenceID = ^uint32(0)
 			}
-			return
+			if errors.Is(err, ua.StatusBadEncodingError) {
+				// A notification in this batch cannot be encoded, and it
+				// would fail every later publish too: drop the batch and
+				// answer the publish request.
+				if s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Error(fmt.Sprintf("dropping %d notifications for subscription #%d: %v", len(publishQueue), s.ID, err))
+				}
+				publishQueue = make(map[uint32]*ua.MonitoredItemNotification)
+				fault := &ua.ServiceFault{ResponseHeader: responseHeader(pubreq.Req.RequestHeader.RequestHandle, ua.StatusBadEncodingError)}
+				if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, fault); err != nil && s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+				}
+				continue
+			}
+			// The channel of this publish request is gone (the client reconnected
+			// or went away). Keep the notifications for the next publish
+			// request; the subscription only expires via the lifetime counter.
+			if s.srv.srv.cfg.logger != nil {
+				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+			}
+			continue
 		}
 		if s.srv.srv.cfg.logger != nil {
 			s.srv.srv.cfg.logger.Debug("Published %d items OK for %d", len(publishQueue), s.ID)
 		}
+		publishQueue = make(map[uint32]*ua.MonitoredItemNotification)
 		// wait till we've got a publish request.
 	}
 }

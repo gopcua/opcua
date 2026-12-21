@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -13,7 +15,7 @@ import (
 
 // MonitoredItemService implements the MonitoredItem Service Set.
 //
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13
 type MonitoredItemService struct {
 	SubService *SubscriptionService
 	Mu         sync.Mutex
@@ -124,14 +126,41 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 			val.Value = &ua.DataValue{}
 			val.Value.Status = ua.StatusBad
 			val.Value.EncodingMask |= ua.DataValueStatusCode
-			item.Sub.NotifyChannel <- val
+			notify(item.Sub, val)
 			continue
 		}
-		dv := ns.Attribute(n, item.Req.ItemToMonitor.AttributeID)
-		val.Value = dv
-		item.Sub.NotifyChannel <- val
+		val.Value = s.attribute(ns, n, item.Req.ItemToMonitor.AttributeID)
+		notify(item.Sub, val)
 	}
 
+}
+
+// attribute reads an attribute for a notification. CreateMonitoredItems
+// calls ChangeNotification on a goroutine of its own, outside the request,
+// so a panic in the namespace, such as in an application's value function,
+// is turned into Bad_InternalError here instead of ending the server.
+func (s *MonitoredItemService) attribute(ns NameSpace, n *ua.NodeID, attr ua.AttributeID) (dv *ua.DataValue) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.SubService.srv.cfg.logger != nil {
+				s.SubService.srv.cfg.logger.Error(fmt.Sprintf("reading %s for a notification panicked: %v\n%s", n, r, debug.Stack()))
+			}
+			dv = &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: ua.StatusBadInternalError}
+		}
+	}()
+	return ns.Attribute(n, attr)
+}
+
+// notify hands val to the subscription's background task, or drops it once that task has
+// returned.
+//
+// Once the task has returned, nothing reads NotifyChannel any more, so a plain
+// send would block forever.
+func notify(sub *Subscription, val *ua.MonitoredItemNotification) {
+	select {
+	case sub.NotifyChannel <- val:
+	case <-sub.done:
+	}
 }
 
 func (s *MonitoredItemService) NextID() uint32 {
@@ -151,7 +180,12 @@ type MonitoredItem struct {
 	Mode ua.MonitoringMode
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.2
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
+// TODO: per-item results are never validated; every item is accepted with
+// StatusOK whether or not the node exists. Part 4 §5.13.2.4 (Table 65) defines
+// operation-level result codes such as Bad_NodeIdUnknown. Once implemented,
+// client failure-mode tests (e.g. a rejected item during subscription
+// recreation) could run against this server instead of an integration fixture.
 func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -180,6 +214,10 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	}
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 	if sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
 		return nil, errors.New("not your subscription, bro")
 	}
@@ -245,7 +283,7 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.3
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.3
 func (s *MonitoredItemService) ModifyMonitoredItems(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -258,7 +296,7 @@ func (s *MonitoredItemService) ModifyMonitoredItems(sc *uasc.SecureChannel, r ua
 	return serviceUnsupported(req.RequestHeader), nil
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.4
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.4
 func (s *MonitoredItemService) SetMonitoringMode(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -274,17 +312,24 @@ func (s *MonitoredItemService) SetMonitoringMode(sc *uasc.SecureChannel, r ua.Re
 	results := make([]ua.StatusCode, len(req.MonitoredItemIDs))
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 
+	// Part 4 §5.13.4.2: an unknown monitored item id reports
+	// Bad_MonitoredItemIdInvalid; the loop continues with the next id.
 	for i := range req.MonitoredItemIDs {
 		id := req.MonitoredItemIDs[i]
 		item, ok := s.Items[id]
 
-		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
-			results[i] = ua.StatusBadSessionIDInvalid
-		}
-
 		if !ok {
 			results[i] = ua.StatusBadMonitoredItemIDInvalid
+			continue
+		}
+
+		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
+			results[i] = ua.StatusBadSessionIDInvalid
 			continue
 		}
 		item.Mode = req.MonitoringMode
@@ -306,7 +351,7 @@ func (s *MonitoredItemService) SetMonitoringMode(sc *uasc.SecureChannel, r ua.Re
 
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.5
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.5
 func (s *MonitoredItemService) SetTriggering(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -319,7 +364,7 @@ func (s *MonitoredItemService) SetTriggering(sc *uasc.SecureChannel, r ua.Reques
 	return serviceUnsupported(req.RequestHeader), nil
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.6
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.6
 func (s *MonitoredItemService) DeleteMonitoredItems(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -334,17 +379,25 @@ func (s *MonitoredItemService) DeleteMonitoredItems(sc *uasc.SecureChannel, r ua
 	defer s.Mu.Unlock()
 
 	sess := s.SubService.srv.Session(req.RequestHeader)
+	if sess == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 
+	// Part 4 §5.13.6.2: an unknown monitored item id reports
+	// Bad_MonitoredItemIdInvalid; the loop continues with the next id.
 	results := make([]ua.StatusCode, len(req.MonitoredItemIDs))
 	for i := range req.MonitoredItemIDs {
 		id := req.MonitoredItemIDs[i]
 		item, ok := s.Items[id]
 		if !ok {
 			results[i] = ua.StatusBadMonitoredItemIDInvalid
+			continue
 		}
 
 		if item.Sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
 			results[i] = ua.StatusBadSessionIDInvalid
+			continue
 		}
 
 		// this function gets the lock so we need to do it in the background so it can happen after our lock is released.

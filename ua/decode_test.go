@@ -6,6 +6,7 @@ package ua
 
 import (
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -208,6 +209,25 @@ func TestCodec(t *testing.T) {
 			name: "DateTimeZero",
 			v:    &struct{ V time.Time }{time.Time{}},
 			b:    []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+		},
+		{
+			// one tick past the int64 nanosecond range of time.Time
+			name: "DateTime past UnixNano range",
+			v:    &struct{ V time.Time }{time.Date(2262, time.April, 11, 23, 47, 16, 854775900, time.UTC)},
+			b:    []byte{0xaf, 0xc7, 0x1f, 0x50, 0xf3, 0x5f, 0xe5, 0x02},
+		},
+		{
+			// Part 6 §5.2.2.5 maximum DateTime: a time at or after
+			// 9999-12-31T23:59:59Z encodes as the maximum Int64.
+			name: "DateTime9999",
+			v:    &struct{ V time.Time }{time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)},
+			b:    []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		},
+		{
+			// tick 1, underflowing the 1601 epoch subtraction
+			name: "DateTimeTick1",
+			v:    &struct{ V time.Time }{time.Date(1601, time.January, 1, 0, 0, 0, 100, time.UTC)},
+			b:    []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
 		},
 		{
 			name: "DateTime as Timestamp",
@@ -418,4 +438,42 @@ func TestFailDecodeArray(t *testing.T) {
 	var a [2]int32
 	_, err := Decode(b, &a)
 	require.Error(t, err, "was expecting error for tryig to decode a stream of bytes with length 3 into an array of size 2")
+}
+
+func TestDecodeSliceBoundsElementCount(t *testing.T) {
+	// A slice element occupies at least one byte on the wire, so a declared
+	// element count larger than the bytes left in the buffer is impossible and
+	// must not drive a MakeSlice of that size.
+	t.Run("oversized count errors without allocating", func(t *testing.T) {
+		// Declares 100,000,000 elements but carries only the 4-byte count.
+		// Without the bound this drove an ~800MB MakeSlice before failing; the
+		// guard must reject it up front, so allocation stays tiny.
+		b := []byte{0x00, 0xe1, 0xf5, 0x05}
+		v := &struct{ S []*A }{}
+
+		var m1, m2 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m1)
+		_, err := Decode(b, v)
+		runtime.ReadMemStats(&m2)
+
+		require.Error(t, err, "expected error for element count exceeding remaining bytes")
+		require.Less(t, m2.TotalAlloc-m1.TotalAlloc, uint64(1<<20),
+			"decode allocated too much for a 4-byte input; the element count was not bounded")
+	})
+
+	t.Run("valid small slice still decodes", func(t *testing.T) {
+		b := []byte{
+			// len = 2
+			0x02, 0x00, 0x00, 0x00,
+			// A{V:1}
+			0x01, 0x00, 0x00, 0x00,
+			// A{V:2}
+			0x02, 0x00, 0x00, 0x00,
+		}
+		v := &struct{ S []*A }{}
+		_, err := Decode(b, v)
+		require.NoError(t, err)
+		require.Equal(t, []*A{{V: 1}, {V: 2}}, v.S)
+	})
 }

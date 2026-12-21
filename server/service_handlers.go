@@ -6,8 +6,11 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 	"time"
 
+	"github.com/gopcua/opcua/errors"
 	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -109,23 +112,34 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	var err error
 
 	typeID := ua.ServiceTypeID(req)
-	h, ok := s.handlers[typeID]
-	if ok {
-		resp, err = h(sc, req, reqID)
-	} else {
-		if typeID == 0 {
-			if s.cfg.logger != nil {
-				s.cfg.logger.Warn("unknown service %T. Did you call register?", req)
+	switch {
+	case s.discoveryOnlyChannel(sc) && !isDiscoveryService(typeID):
+		// Refused below, with the status the switch on err turns into a
+		// ServiceFault.
+		err = ua.StatusBadSecurityModeInsufficient
+	default:
+		h, ok := s.handlers[typeID]
+		if ok {
+			resp, err = s.callHandler(h, sc, req, reqID)
+		} else {
+			if typeID == 0 {
+				if s.cfg.logger != nil {
+					s.cfg.logger.Warn("unknown service %T. Did you call register?", req)
+				}
 			}
+			err = ua.StatusBadServiceUnsupported
 		}
-		err = ua.StatusBadServiceUnsupported
 	}
 
+	var handle uint32
+	if h := req.Header(); h != nil {
+		handle = h.RequestHandle
+	}
 	if err != nil {
 		if statusCode, ok := err.(ua.StatusCode); ok {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, statusCode)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, statusCode)}
 		} else {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, ua.StatusBadUnexpectedError)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadUnexpectedError)}
 		}
 	}
 
@@ -134,11 +148,80 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	}
 
 	err = sc.SendResponseWithContext(ctx, reqID, resp)
+	if errors.Is(err, ua.StatusBadEncodingError) {
+		// Nothing was written: answer the request, or the client waits
+		// for its timeout.
+		if s.cfg.logger != nil {
+			s.cfg.logger.Error(fmt.Sprintf("encoding the response to %T failed: %v", req, err))
+		}
+		err = sc.SendResponseWithContext(ctx, reqID, &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadEncodingError)})
+	}
 	if err != nil {
 		if s.cfg.logger != nil {
 			s.cfg.logger.Warn("Error sending response: %s\n", err)
 		}
 	}
+}
+
+// callHandler calls h and turns a panic in it into Bad_InternalError, so
+// that it fails only this request and not the server.
+func (s *Server) callHandler(h Handler, sc *uasc.SecureChannel, req ua.Request, reqID uint32) (resp ua.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.cfg.logger != nil {
+				s.cfg.logger.Error(fmt.Sprintf("handling %T panicked: %v\n%s", req, r, debug.Stack()))
+			}
+			resp, err = nil, ua.StatusBadInternalError
+		}
+	}()
+	return h(sc, req, reqID)
+}
+
+// discoveryOnlyChannel reports whether sc is a None channel the server does
+// not offer as one of its endpoints. A client may always open such a channel
+// to run the discovery services, because OPC 10000-4 v1.05 §5.5.4.1
+// (GetEndpoints), §5.5.3.1 (FindServersOnNetwork) and §5.5.2.1 (FindServers)
+// all say:
+//
+//	"This Service shall not require message security but it may require
+//	 transport layer security."
+//
+// On it the server answers the discovery services only; every other service
+// is refused with Bad_SecurityModeInsufficient, which OPC 10000-4 §7.38.2
+// defines exactly for that case:
+//
+//	"Bad_SecurityModeInsufficient The SecurityPolicy and/or
+//	 MessageSecurityMode do not match the Server requirements to complete
+//	 the operation."
+//
+// A server that offers the None pair on an endpoint serves everything on a
+// None channel, and a server without any security enabled does too.
+func (s *Server) discoveryOnlyChannel(sc *uasc.SecureChannel) bool {
+	if len(s.cfg.enabledSec) == 0 {
+		return false
+	}
+	if sc.HasMessageSecurity() {
+		return false
+	}
+	for _, sec := range s.cfg.enabledSec {
+		if sec.secPolicy == ua.SecurityPolicyURINone && sec.secMode == ua.MessageSecurityModeNone {
+			return false
+		}
+	}
+	return true
+}
+
+// isDiscoveryService reports whether typeID is one of the discovery services
+// a client may run without message security (OPC 10000-4 §5.5.2 FindServers,
+// §5.5.3 FindServersOnNetwork, §5.5.4 GetEndpoints).
+func isDiscoveryService(typeID uint16) bool {
+	switch typeID {
+	case id.FindServersRequest_Encoding_DefaultBinary,
+		id.FindServersOnNetworkRequest_Encoding_DefaultBinary,
+		id.GetEndpointsRequest_Encoding_DefaultBinary:
+		return true
+	}
+	return false
 }
 
 func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {
