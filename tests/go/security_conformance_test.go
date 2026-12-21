@@ -104,11 +104,8 @@ func TestSecurityModeRoundtrip_Part6_674(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srvCert, srvKey := genSelfSignedCert(t, "urn:gopcua:conformance:server")
 			cliCert, cliKey := genSelfSignedCert(t, "urn:gopcua:conformance:client")
-			// A port the kernel picks, not a fixed one: 4867x lies in
-			// Linux's ephemeral range, where any outgoing connection of
-			// another test can hold it ("bind: address already in use").
-			// Picked after the key generation, so the port stays free for
-			// as short a time as possible before Start binds it.
+			// After the key generations, so the port stays free for as
+			// short a time as possible before Start binds it.
 			port := freeLocalhostPort(t)
 
 			s := server.New(
@@ -178,13 +175,13 @@ func TestSecurityModeRoundtrip_Part6_674(t *testing.T) {
 }
 
 // freeLocalhostPort returns a port the kernel picks, free now on the
-// address the server binds for localhost. The server listens on the first
-// address localhost resolves to, which can be ::1 rather than 127.0.0.1.
+// address the server binds for localhost: the first address
+// uacp.ResolveEndpoint gets for localhost, which can be ::1 rather than
+// 127.0.0.1.
 func freeLocalhostPort(t *testing.T) int {
 	t.Helper()
 	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), "localhost")
 	require.NoError(t, err)
-	require.NotEmpty(t, addrs)
 	ln, err := net.Listen("tcp", net.JoinHostPort(addrs[0].String(), "0"))
 	require.NoError(t, err)
 	defer ln.Close()
