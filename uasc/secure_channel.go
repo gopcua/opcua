@@ -251,8 +251,10 @@ type SecureChannel struct {
 
 	// openingInstance is a temporary var that allows the dispatcher know how to handle a open channel request
 	// note: we only allow a single "open" request in flight at any point in time. The mutex is held for the entire
-	// duration of the "open" request.
-	openingInstance *channelInstance
+	// duration of the "open" request. The pointer is atomic because the
+	// dispatcher reads it for every OPN it receives, including one that
+	// arrives after open gave up on its request and cleared it.
+	openingInstance atomic.Pointer[channelInstance]
 	openingMu       sync.Mutex
 
 	// securityTokenID is the TokenId of the security token the server
@@ -333,11 +335,12 @@ func NewServerSecureChannel(endpoint string, c *uacp.Conn, cfg *Config, errCh ch
 		debug.Printf("uasc %d: Config.OfferedSecurityPolicies is nil: accepting every security policy and mode the channel can decrypt", s.c.ID())
 	}
 
-	s.openingInstance = newChannelInstance(s)
-	s.openingInstance.secureChannelID = secureChannelID
+	opening := newChannelInstance(s)
+	opening.secureChannelID = secureChannelID
+	opening.securityTokenID = securityTokenID
+	s.openingInstance.Store(opening)
 	s.sendSequenceNumber = sequenceNumber
 	s.securityTokenID = securityTokenID
-	s.openingInstance.securityTokenID = securityTokenID
 
 	return s, nil
 }
@@ -797,7 +800,8 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 			return nil, ua.StatusBadDecodingError // todo(dh): check if this is the correct error
 		}
 
-		if s.openingInstance == nil {
+		opening := s.openingInstance.Load()
+		if opening == nil {
 			return nil, errors.Errorf("sechan: invalid state. openingInstance is nil.")
 		}
 
@@ -863,16 +867,16 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 				if !ok {
 					return nil, ua.StatusBadCertificateInvalid
 				}
-				algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, s.openingInstance.sc.cfg.LocalKey, remoteKey)
+				algo, err := uapolicy.Asymmetric(s.cfg.SecurityPolicyURI, opening.sc.cfg.LocalKey, remoteKey)
 				if err != nil {
 					return nil, err
 				}
 
-				s.openingInstance.algo = algo
+				opening.algo = algo
 			}
 		}
 
-		decryptWith = s.openingInstance
+		decryptWith = opening
 	case "CLO":
 		return nil, io.EOF
 	case "MSG":
@@ -1064,7 +1068,7 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 	s.openingMu.Lock()
 	defer s.openingMu.Unlock()
 
-	if s.openingInstance != nil {
+	if s.openingInstance.Load() != nil {
 		return errors.Errorf("sechan: invalid state. openingInstance must be nil when opening a new secure channel.")
 	}
 
@@ -1102,30 +1106,28 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 		return err
 	}
 
-	s.openingInstance = newChannelInstance(s)
-	// s.openingInstance.secureChannelID = s.secureChannelID
-	// s.openingInstance.securityTokenID = s.securityTokenID
-
+	// Build the instance before the dispatcher can see it.
+	opening := newChannelInstance(s)
 	if requestType == ua.SecurityTokenRequestTypeRenew {
 		// The SequenceNumber does not reset for a new TokenId (OPC 10000-6
 		// §6.7.2.4); both instances keep drawing from the channel's counter
 		// so there is nothing to hand over here.
-		s.openingInstance.secureChannelID = instance.secureChannelID
+		opening.secureChannelID = instance.secureChannelID
 	}
+	opening.algo = algo
+	opening.SetMaximumBodySize(int(s.c.SendBufSize()))
+	s.openingInstance.Store(opening)
 
 	// trigger cleanup after we are all done
 	defer func() {
-		if s.openingInstance == nil || s.openingInstance.state != channelActive {
+		if opening.state != channelActive {
 			debug.Printf("uasc %d: failed to open a new secure channel", s.c.ID())
 		}
-		s.openingInstance = nil
+		s.openingInstance.Store(nil)
 	}()
 
 	reqID := s.nextRequestID()
 	s.openingReqID.Store(reqID)
-
-	s.openingInstance.algo = algo
-	s.openingInstance.SetMaximumBodySize(int(s.c.SendBufSize()))
 
 	localNonce, err := clientNonce(s.cfg, algo)
 	if err != nil {
@@ -1140,13 +1142,13 @@ func (s *SecureChannel) open(ctx context.Context, instance *channelInstance, req
 		RequestedLifetime:     s.cfg.Lifetime,
 	}
 
-	return s.sendRequestWithTimeout(ctx, req, reqID, s.openingInstance, nil, s.cfg.RequestTimeout, func(v ua.Response) error {
+	return s.sendRequestWithTimeout(ctx, req, reqID, opening, nil, s.cfg.RequestTimeout, func(v ua.Response) error {
 		debug.Printf("OpenSecureChannelResponse handler")
 		resp, ok := v.(*ua.OpenSecureChannelResponse)
 		if !ok {
 			return errors.Errorf("got %T, want OpenSecureChannelResponse", v)
 		}
-		return s.handleOpenSecureChannelResponse(resp, requestType, localNonce, s.openingInstance)
+		return s.handleOpenSecureChannelResponse(resp, requestType, localNonce, opening)
 	})
 }
 
@@ -1218,7 +1220,7 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 
 	s.instances[resp.SecurityToken.ChannelID] = append(
 		s.instances[resp.SecurityToken.ChannelID],
-		s.openingInstance,
+		instance,
 	)
 
 	s.activeInstance = instance
@@ -1392,7 +1394,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	// behind with its keys: messages secured with the old token keep
 	// arriving until it expires (OPC 10000-6 §6.7.4).
 	instance := newChannelInstance(s)
-	instance.secureChannelID = s.openingInstance.secureChannelID
+	instance.secureChannelID = s.openingInstance.Load().secureChannelID
 	if req.RequestType == ua.SecurityTokenRequestTypeRenew {
 		s.securityTokenID++
 	}

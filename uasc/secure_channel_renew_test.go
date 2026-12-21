@@ -392,7 +392,7 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 	// + 75 % of the lifetime.
 	issuedAt := time.Now()
 	instance := newChannelInstance(s)
-	s.openingInstance = instance
+	s.openingInstance.Store(instance)
 	issued := &ua.OpenSecureChannelResponse{
 		ResponseHeader: &ua.ResponseHeader{
 			Timestamp:          issuedAt,
@@ -415,7 +415,7 @@ func TestClientRenewsTokenOnlyAfter75PercentOfLifetime_Part4_5521(t *testing.T) 
 	// RENEW's open() refuses to run with it still set. The renewal
 	// goroutine reads it under openingMu, so clear it under that lock.
 	s.openingMu.Lock()
-	s.openingInstance = nil
+	s.openingInstance.Store(nil)
 	s.openingMu.Unlock()
 
 	// Nothing but a renewal makes the client write to the wire, so the
