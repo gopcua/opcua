@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
-  "enabledManagers": ["gomod", "github-actions", "custom.regex"],
+  "enabledManagers": ["gomod", "github-actions"],
   "rangeStrategy": "bump",
   "labels": ["dependencies"],
   "commitMessagePrefix": "[renovate]chore(deps):",
@@ -15,17 +15,6 @@
     "enabled": true,
     "prConcurrentLimit": 5
   },
-  "customManagers": [
-    {
-      "customType": "regex",
-      "description": "Track the go directive in go.mod as the golang Docker image, so a Go release reaches a pull request without the release age or the schedule",
-      "managerFilePatterns": ["/(^|/)go\\.mod$/"],
-      "matchStrings": ["(?:^|\\n)go (?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)\\n"],
-      "depNameTemplate": "golang",
-      "datasourceTemplate": "docker",
-      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+(?:\\.\\d+)?)(?:-.*)?$"
-    }
-  ],
   "packageRules": [
     {
       "description": "One pull request for all Go module updates",
@@ -34,15 +23,11 @@
       "groupSlug": "all-deps"
     },
     {
-      "description": "The go directive is updated by the custom manager above, not by the gomod manager",
-      "matchDepNames": ["go"],
+      "description": "Keep the go directive at the newest stable Go. Prereleases such as go1.28rc1 are never proposed. Go ships security fixes as releases, and GitHub's advisories cannot be relied on to route them, so a new Go release proposes its bump at once",
       "matchManagers": ["gomod"],
-      "enabled": false
-    },
-    {
-      "description": "A Go release proposes its directive bump at once: Go security fixes ship as Go releases, and GitHub's advisories cannot be relied on to route them",
-      "matchDatasources": ["docker"],
-      "matchPackageNames": ["golang"],
+      "matchDepNames": ["go"],
+      "matchDepTypes": ["golang"],
+      "rangeStrategy": "bump",
       "groupName": "golang",
       "groupSlug": "golang",
       "minimumReleaseAge": null,
