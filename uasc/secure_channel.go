@@ -1622,20 +1622,33 @@ func (s *SecureChannel) sendRequestWithTimeout(
 		s.popHandler(reqID)
 		return ctx.Err()
 	case <-s.disconnected:
+		// The dispatcher hands over an answer before it ends, so an
+		// answer that is already here wins over the disconnect.
+		select {
+		case msg := <-ch:
+			return handleResponse(msg, h)
+		default:
+		}
 		s.popHandler(reqID)
 		return io.EOF
 	case msg := <-ch:
-		if msg.Err != nil {
-			if msg.Response() != nil {
-				_ = h(msg.Response()) // ignore result because msg.Err takes precedence
-			}
-			return msg.Err
-		}
-		return h(msg.Response())
+		return handleResponse(msg, h)
 	case <-timer.C:
 		s.popHandler(reqID)
 		return ua.StatusBadTimeout
 	}
+}
+
+// handleResponse passes msg's response to h and returns msg's error, which
+// takes precedence over h's.
+func handleResponse(msg *MessageBody, h ResponseHandler) error {
+	if msg.Err != nil {
+		if msg.Response() != nil {
+			_ = h(msg.Response())
+		}
+		return msg.Err
+	}
+	return h(msg.Response())
 }
 
 // failPending sends err to every request waiting for a reply and removes
@@ -1833,7 +1846,12 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, io.ErrShortWrite
 		}
 		sent++
-		if clearErr != nil {
+		// After the last chunk the request is on the wire, and the answer
+		// can already have closed the connection: the client closes a
+		// channel whose answer it cannot decode. The answer, or the
+		// disconnect, then reaches the caller through resp.
+		lastChunk := i == len(chunks)-1
+		if clearErr != nil && !(lastChunk && errors.Is(clearErr, net.ErrClosed)) {
 			return nil, clearErr
 		}
 

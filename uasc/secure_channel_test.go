@@ -1232,3 +1232,35 @@ func TestClientNonce(t *testing.T) {
 		require.NotEqual(t, a, b)
 	})
 }
+
+// TestSendRequestAnsweredBeforeTheDeadlineClear checks the order a client
+// sees when an answer it cannot decode arrives before the send has cleared
+// its write deadline: the dispatcher hands the answer to the request and
+// ends, and the client closes the connection. The request returns the
+// answer's error, not the closed connection or the disconnect.
+func TestSendRequestAnsweredBeforeTheDeadlineClear(t *testing.T) {
+	// The wait picks at random among ready cases, so a wait that does not
+	// prefer the answer fails about half the rounds; 20 make that a
+	// certain failure.
+	for range 20 {
+		s, instance, _ := newTestRequestChannel(t)
+		// newTestRequestChannel builds no dispatcher, so the test makes
+		// the channel it would close on its way out.
+		s.disconnected = make(chan struct{})
+		s.writeDeadline = func(d time.Time) error {
+			if d.IsZero() {
+				// The dispatcher's order: deliver the answer, then end.
+				ch, ok := s.popHandler(42)
+				require.True(t, ok, "the request's handler must be registered before its deadline is cleared")
+				ch <- &MessageBody{Err: ua.StatusBadDecodingError}
+				s.markDisconnected()
+				require.NoError(t, s.c.Close())
+			}
+			return s.c.SetWriteDeadline(d)
+		}
+
+		err := s.sendRequestWithTimeout(context.Background(), &ua.ReadRequest{}, 42, instance, nil, time.Second,
+			func(ua.Response) error { return nil })
+		require.ErrorIs(t, err, ua.StatusBadDecodingError)
+	}
+}
