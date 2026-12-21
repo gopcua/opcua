@@ -65,11 +65,14 @@ type Config struct {
 }
 
 func DefaultDialer() *uacp.Dialer {
+	// Copy the ACK so that options like MaxMessageSize change this dialer
+	// only and not uacp.DefaultClientACK, which every client starts from.
+	ack := *uacp.DefaultClientACK
 	return &uacp.Dialer{
 		Dialer: &net.Dialer{
 			Timeout: DefaultDialTimeout,
 		},
-		ClientACK: uacp.DefaultClientACK,
+		ClientACK: &ack,
 	}
 }
 
@@ -219,6 +222,19 @@ func SecurityModeString(s string) Option {
 func SecurityPolicy(s string) Option {
 	return func(cfg *Config) error {
 		cfg.sechan.SecurityPolicyURI = ua.FormatSecurityPolicyURI(s)
+		return nil
+	}
+}
+
+// ForceNonEmptyNonce makes the client send a random ClientNonce of 32 bytes
+// in the OpenSecureChannel request under SecurityPolicy None, for servers
+// that close the connection when the ClientNonce is null. It does not change
+// the nonces of the other security policies or the nonce in CreateSession.
+//
+// See https://github.com/gopcua/opcua/issues/894.
+func ForceNonEmptyNonce() Option {
+	return func(cfg *Config) error {
+		cfg.sechan.ForceNonEmptyNonce = true
 		return nil
 	}
 }
@@ -413,11 +429,28 @@ func SecurityFromEndpoint(ep *ua.EndpointDescription, authType ua.UserTokenType)
 		cfg.sechan.RemoteCertificate = ep.ServerCertificate
 		cfg.sechan.Thumbprint = uapolicy.Thumbprint(ep.ServerCertificate)
 
+		// Prefer a user token whose security policy matches the channel's
+		// policy: the credentials are encrypted with this policy, so it must
+		// be compatible with the server certificate's key size. Fall back to
+		// the first matching token for backward compatibility.
+		// On a None channel, skip the exact-match preference: it would
+		// select an unencrypted token and send the password in clear.
+		var token *ua.UserTokenPolicy
 		for _, t := range ep.UserIdentityTokens {
 			if t.TokenType != authType {
 				continue
 			}
+			if token == nil {
+				token = t
+			}
+			if ep.SecurityPolicyURI != ua.SecurityPolicyURINone &&
+				(t.SecurityPolicyURI == ep.SecurityPolicyURI || t.SecurityPolicyURI == "") {
+				token = t
+				break
+			}
+		}
 
+		if token != nil {
 			if cfg.session.UserIdentityToken == nil {
 				switch authType {
 				case ua.UserTokenTypeAnonymous:
@@ -431,9 +464,9 @@ func SecurityFromEndpoint(ep *ua.EndpointDescription, authType ua.UserTokenType)
 				}
 			}
 
-			setPolicyID(cfg.session.UserIdentityToken, t.PolicyID)
-			if t.SecurityPolicyURI != "" {
-				cfg.session.AuthPolicyURI = t.SecurityPolicyURI
+			setPolicyID(cfg.session.UserIdentityToken, token.PolicyID)
+			if token.SecurityPolicyURI != "" {
+				cfg.session.AuthPolicyURI = token.SecurityPolicyURI
 			} else {
 				cfg.session.AuthPolicyURI = ep.SecurityPolicyURI
 			}
@@ -592,6 +625,15 @@ func Dialer(d *uacp.Dialer) Option {
 func DialTimeout(d time.Duration) Option {
 	return func(cfg *Config) error {
 		cfg.dialer.Dialer.Timeout = d
+		return nil
+	}
+}
+
+// PreResolver sets a resolver that translates the endpoint's host name to IP
+// addresses before DNS is used. See uacp.PreResolver.
+func PreResolver(pr uacp.PreResolver) Option {
+	return func(cfg *Config) error {
+		cfg.dialer.PreResolver = pr
 		return nil
 	}
 }

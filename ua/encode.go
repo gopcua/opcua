@@ -93,6 +93,24 @@ func encode(val reflect.Value, name string) ([]byte, error) {
 	return dump(buf.Bytes(), buf.Error())
 }
 
+// fieldName and elemName build the path of a value, such as
+// "*ua.ReadRequest.NodesToRead[3].NodeID", which only the codec debug output
+// prints. Without OPC_DEBUG=codec they return "", so encoding and decoding
+// do not build a string for every struct field and slice element.
+func fieldName(name string, t reflect.Type, i int) string {
+	if !debugCodec {
+		return ""
+	}
+	return name + "." + t.Field(i).Name
+}
+
+func elemName(name string, i int) string {
+	if !debugCodec {
+		return ""
+	}
+	return fmt.Sprintf("%s[%d]", name, i)
+}
+
 func dump(b []byte, err error) ([]byte, error) {
 	if debugCodec {
 		fmt.Printf("%s---\n", hex.Dump(b))
@@ -104,9 +122,7 @@ func writeStruct(val reflect.Value, name string) ([]byte, error) {
 	var buf []byte
 	valt := val.Type()
 	for i := 0; i < val.NumField(); i++ {
-		ft := valt.Field(i)
-		fname := name + "." + ft.Name
-		b, err := encode(val.Field(i), fname)
+		b, err := encode(val.Field(i), fieldName(name, valt, i))
 		if err != nil {
 			return nil, err
 		}
@@ -137,8 +153,7 @@ func writeSlice(val reflect.Value, name string) ([]byte, error) {
 
 	// loop over elements
 	for i := 0; i < val.Len(); i++ {
-		ename := fmt.Sprintf("%s[%d]", name, i)
-		b, err := encode(val.Index(i), ename)
+		b, err := encode(val.Index(i), elemName(name, i))
 		if err != nil {
 			return nil, err
 		}
@@ -168,8 +183,7 @@ func writeArray(val reflect.Value, name string) ([]byte, error) {
 	// loop over elements
 	// we write all the elements, also the zero values
 	for i := 0; i < val.Len(); i++ {
-		ename := fmt.Sprintf("%s[%d]", name, i)
-		b, err := encode(val.Index(i), ename)
+		b, err := encode(val.Index(i), elemName(name, i))
 		if err != nil {
 			return nil, err
 		}

@@ -18,8 +18,10 @@ type channelBroker struct {
 
 	wg sync.WaitGroup
 
-	// mu protects concurrent modification of s, secureChannelID, and secureTokenID
+	// mu protects concurrent modification of s, closed, secureChannelID, and secureTokenID
 	mu sync.RWMutex
+	// closed is set by Close; no channel is registered after it
+	closed bool
 	// s is a slice of all SecureChannels watched by the channelBroker
 	s map[uint32]*uasc.SecureChannel
 
@@ -33,17 +35,38 @@ type channelBroker struct {
 	// get funneled into for handling
 	msgChan chan *uasc.MessageBody
 	logger  Logger
+
+	// offeredSecurityPolicies maps each security policy the server offers
+	// to the message security modes it is offered with; the pairs a client
+	// may open a secure channel with. nil accepts every pair.
+	offeredSecurityPolicies map[string][]ua.MessageSecurityMode
 }
 
-func newChannelBroker(logger Logger) *channelBroker {
+// offeredSecurityPoliciesOf collects the (SecurityPolicyURI, MessageSecurityMode)
+// pairs the server offers on its endpoints, keyed by policy. A server with no
+// security enabled offers no pair and gets nil, which leaves its channels
+// accepting every pair as before.
+func offeredSecurityPoliciesOf(secs []security) map[string][]ua.MessageSecurityMode {
+	if len(secs) == 0 {
+		return nil
+	}
+	m := make(map[string][]ua.MessageSecurityMode, len(secs))
+	for _, sec := range secs {
+		m[sec.secPolicy] = append(m[sec.secPolicy], sec.secMode)
+	}
+	return m
+}
+
+func newChannelBroker(logger Logger, offeredSecurityPolicies map[string][]ua.MessageSecurityMode) *channelBroker {
 	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
 	return &channelBroker{
-		endpoints:       make(map[string]*ua.EndpointDescription),
-		s:               make(map[uint32]*uasc.SecureChannel),
-		msgChan:         make(chan *uasc.MessageBody),
-		secureChannelID: uint32(rng.Int31()),
-		secureTokenID:   uint32(rng.Int31()),
-		logger:          logger,
+		endpoints:               make(map[string]*ua.EndpointDescription),
+		s:                       make(map[uint32]*uasc.SecureChannel),
+		msgChan:                 make(chan *uasc.MessageBody),
+		secureChannelID:         uint32(rng.Int31()),
+		secureTokenID:           uint32(rng.Int31()),
+		logger:                  logger,
+		offeredSecurityPolicies: offeredSecurityPolicies,
 	}
 }
 
@@ -55,6 +78,7 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	cfg := defaultChannelConfig()
 	cfg.Certificate = localCert
 	cfg.LocalKey = localKey
+	cfg.OfferedSecurityPolicies = c.offeredSecurityPolicies
 
 	c.mu.Lock()
 	c.secureChannelID++
@@ -82,12 +106,22 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		// sc.Close does nothing on a channel that was never opened, so close
+		// the connection too, or the client waits for its own timeout.
+		sc.Close()
+		conn.Close()
+		return io.EOF
+	}
 	c.s[secureChannelID] = sc
+	// Add under mu, before Close can set closed and start waiting, so wg.Add never runs
+	// concurrently with wg.Wait.
+	c.wg.Add(1)
 	if c.logger != nil {
 		c.logger.Info("Registered new channel (id %d) now at %d channels", secureChannelID, len(c.s))
 	}
 	c.mu.Unlock()
-	c.wg.Add(1)
 outer:
 	for {
 		select {
@@ -116,6 +150,16 @@ outer:
 		}
 	}
 
+	// Close the connection before the channel: it unblocks a sender
+	// stuck in the connection write while holding the channel's send
+	// lock, which sc.Close() - whose CloseSecureChannel send needs the
+	// same lock - would otherwise wait on forever. With the stuck write
+	// failed and the lock released, sc.Close() marks the channel closed;
+	// the closed connection is what makes a later send fail instead of
+	// vanishing into the socket.
+	_ = conn.Close()
+	_ = sc.Close()
+
 	c.mu.Lock()
 	delete(c.s, secureChannelID)
 	c.mu.Unlock()
@@ -129,6 +173,7 @@ outer:
 func (c *channelBroker) Close() error {
 	var err error
 	c.mu.Lock()
+	c.closed = true
 	for _, s := range c.s {
 		s.Close()
 	}
