@@ -58,18 +58,18 @@ This package has four pieces of machinery of its own:
 - **A race is scored in a child process.** The Go race detector fails
   the test binary itself when it reports — measured: a run of the race
   row failed with `WARNING: DATA RACE` from the runtime, with none of
-  the row's own arms firing — so no `knownBug` arm inside the row can
-  intercept a race. The race row
+  the row's own arms firing — so no arm inside the row can intercept a
+  race. The race row
   therefore runs its window in a child of the test binary and reads the
   child's output and exit. A child whose output holds `WARNING: DATA
   RACE` exits **nonzero** - the testing framework fails the very test
   that raced - so the exit code is material only when the output holds
   no report. Keying on the exit code alone makes the row decline every
-  run. The known-bug arm keys on the detector's report naming the row's
-  Attribute frame, a presence a fixed library does not show, and the
-  deletion arm keys on a clean child that completed at least ten reads
-  inside a two-second window - the floor is what stops an empty run
-  passing, so it needs a number and not just a name. A
+  run. The row fails on any detector report, and on the child's own
+  line saying the writer wedged; it passes on a clean child that
+  completed at least ten reads inside a two-second window - the floor
+  is what stops an empty run passing, so it needs a number and not just
+  a name. A
   plain `go test` without `-race` cannot score the row at all, and the
   row declines in that case; `make conformance` runs it with `-race`.
 - **A panic is scored in a child process too.** A server that does not
@@ -154,9 +154,9 @@ source and name what they read in their headers; the earlier rows read
 none, and their headers say so, so silence means nobody checked rather
 than nothing to report.
 
-## The knownBug ledger, 2026-12-17
+## The knownBug ledger, 2026-12-21
 
-One constant stands per row below that says so, declared inside its test function.
+No row in this package carries a constant now; the table says which change closed each one.
 
 | row | state |
 |---|---|
@@ -168,9 +168,9 @@ One constant stands per row below that says so, declared inside its test functio
 | `create_subscription_answers_after_cancel_with_queued_notifications_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/929 stopped a cancelled subscription's queued notifications from wedging the server's message loop. |
 | `publish_answered_on_the_new_channel_after_reactivation_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/934 sent each Publish response on the channel the Publish request came in on. |
 | `publish_without_subscriptions_answers_bad_no_subscription_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/934 answered a Publish on a session without subscriptions with Bad_NoSubscription. |
-| `read_while_writing_is_race_free_test.go` | `knownBug` stands: `MapNamespace.Attribute` reads `ns.Data` without the namespace lock (`server/namespace_map.go:195 and :256`) while `SetValue` writes it under the lock. Measured 2026-11-05: `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/`. |
-| `setvalue_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.41s under `-race`). It exists to catch the regression the fix for the row above invites: with an RLock added to `Attribute` — the obvious fix — `SetValue` wedges (measured, 6.35s, "did not return within 5s"). |
-| `setattribute_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.45s under `-race`). Same guard, at the call site a client Write lands on. |
+| `read_while_writing_is_race_free_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/885 took the namespace lock around each `ns.Data` read in `MapNamespace.Attribute` and had `SetValue` and `SetAttribute` notify after releasing it. Before that, `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/` (measured 2026-11-05); with it, the row is green under `-race`, 9196 reads in the window (measured 2026-12-21). |
+| `setvalue_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-21, 1.52s under `-race`). It exists to catch the regression the fix for the row above invites: on the tree before https://github.com/gopcua/opcua/pull/885, an RLock over all of `Attribute` — the obvious fix — wedges `SetValue` (measured 2026-11-06, 6.35s, "did not return within 5s"). |
+| `setattribute_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-21, 1.57s under `-race`). Same guard, at the call site a client Write lands on. |
 | `client_keeps_working_across_token_renewals_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-16, 17.1s, all three policy arms; re-measured 2026-12-01 against the server that mints a new token per renewal, 17.4s, all arms). It exists to catch a secure channel change that passes every other row and every unit test: an expiry keyed by the secure channel id instead of the token id empties the very bucket the chunk dispatch reads, and against the server this row was measured against — one that answered each renewal with the same TokenId, since fixed — the wipe took the renewed token too, so every response after an expiry was dropped until the next renewal. Measured with that mutant applied: every arm's Read at the first expiry fails, `EOF` on this tree, `StatusBadTimeout` on one that drops silently instead of closing. |
 | `renewal_issues_a_new_security_token_test.go` | no constant; the fix landed with the row (measured 2026-12-01, 0.4s, both arms; against the unfixed tree, 3 of 3 runs red: every RENEW answered with the ISSUE's TokenId, and under Basic256Sha256 Sign the GetEndpoints under the previous token was never answered inside its grace window). It scores the server's own token lifecycle — a scripted UASC-level client renews twice and reads the TokenIds off the wire, then sends under the previous token. Its verdict rests on bytes decoded by gopcua's own codecs, so a bug symmetric on both halves is invisible to it; the row's header says so, the same caveat the fourth row carries. |
 | `delete_monitored_items_on_a_deleted_subscription_answers_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-26, 0.09s, without `-race`; this machine has no C toolchain for it). It exists to catch the two crashes its header describes, both measured with the tree this branch started from: `CreateSubscription` with a requested interval of 0 dies in `panic: non-positive interval for NewTicker`, and `DeleteMonitoredItems` on a deleted subscription's item dies in the nil dereference at the unknown-id branch. Its delivery checks score delivery and not bytes, like the write-half rows'; no encoding row exists for them to name either. |
@@ -180,13 +180,13 @@ One constant stands per row below that says so, declared inside its test functio
 | `malformed_chunk_closes_the_connection_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-01, green 3/3 in 0.45s under `-count=3`, without `-race`; this machine has no C toolchain for it). It exists to catch the half-open connection its header describes, the one commit 9ef1f9a ("server: close a secure channel when its connection ends or fails") closed: measured with that commit reverted the row is red 3/3, every arm ending in "the server left the connection open after a chunk it could not decode: the client's read ended with read tcp 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close, within 5s". Its verdict rests on bytes from outside gopcua - the raw client's chunk is written by hand in the row - and the clauses it quotes (OPC 10000-6 v1.05 §7.1.5, §6.7.7) were fetched from reference.opcfoundation.org, so unlike the older rows' citations they are checkable. |
 | `a_panic_while_answering_a_request_fails_only_that_request_test.go` | no constant; it landed with the change that recovers a panic in `server/` and `uasc/`. Measured 2026-12-18: against the tree that change started from, the child ends with `panic: valuePanics` and the row is red; green with the change. Its status checks are a round trip through two gopcua codecs; the half it is named after, the server outliving the panic, rests on the child's output. |
 
-The constant in `read_while_writing_is_race_free_test.go` is expected to
-be closed by a change to `Attribute`'s locking. The two write-half rows
-are the guard that such a change does not trade the race for a deadlock:
+The constant in `read_while_writing_is_race_free_test.go` was closed by
+a change to `Attribute`'s locking. The two write-half rows are the guard
+that such a change does not trade the race for a deadlock:
 measured, an RLock in `Attribute` turns both write call sites into
-self-deadlocks, because the notification path re-enters `Attribute` on
-the calling goroutine while the caller holds the namespace lock
-(`server/monitored_item_service.go:130`).
+self-deadlocks when they notify under the namespace lock, because the
+notification path re-enters `Attribute` on the calling goroutine
+(`server/monitored_item_service.go`, `ChangeNotification`).
 
 ## What a cold author still needs
 
