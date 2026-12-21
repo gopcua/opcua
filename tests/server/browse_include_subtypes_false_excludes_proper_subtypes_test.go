@@ -33,11 +33,9 @@
 // a variable held by a HasOrderedComponent reference, a proper subtype
 // of HasComponent. Building the node makes the reference the row's
 // own fact rather than whatever the imported nodeset carries, and the
-// harness's MapNamespace cannot hold it - its Browse
-// (server/namespace_map.go:76) never consults suitableRef, a separate
-// gap this row does not score. The browse itself goes through the real
-// ViewService.Browse over the wire with a real gopcua client, through
-// browseRefs at the end of this file. See harness.go.
+// harness's MapNamespace cannot hold it. The browse itself goes
+// through the real ViewService.Browse over the wire with a real gopcua
+// client, through browseRefs at the end of this file. See harness.go.
 //
 // The row asserts that the child is returned when the filter asks for
 // HasComponent with includeSubtypes=true - a setup check, so the false

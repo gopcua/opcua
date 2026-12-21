@@ -151,7 +151,7 @@ func suitableDirection(bd ua.BrowseDirection, isForward bool) bool {
 }
 
 func suitableRefType(srv *Server, ref1, ref2 *ua.NodeID, subtypes bool) bool {
-	if ref1.Equal(ua.NewNumericNodeID(0, 0)) {
+	if ref1 == nil || ref1.Equal(ua.NewNumericNodeID(0, 0)) {
 		// refType is not specified in browse description. Return all types
 		return true
 	}

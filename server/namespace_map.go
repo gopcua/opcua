@@ -116,6 +116,18 @@ func (ns *MapNamespace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 
 	}
 
+	// Every tag is the same kind of reference, so one check answers for all.
+	if !suitableRef(ns.srv, bd, &ua.ReferenceDescription{
+		ReferenceTypeID: ua.NewNumericNodeID(0, id.HasComponent),
+		IsForward:       true,
+		NodeClass:       ua.NodeClassVariable,
+	}) {
+		return &ua.BrowseResult{
+			StatusCode: ua.StatusGood,
+			References: []*ua.ReferenceDescription{},
+		}
+	}
+
 	refs := make([]*ua.ReferenceDescription, len(ns.Data))
 
 	// Sort the keys so reference order is stable across calls: BrowseNext
