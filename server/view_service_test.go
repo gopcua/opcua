@@ -227,3 +227,21 @@ func TestSuitableRefTypeWithoutSubtypes(t *testing.T) {
 	require.False(t, suitableRefType(s, references, ua.NewNumericNodeID(0, id.HierarchicalReferences), false),
 		"other subtypes must not match when subtypes are excluded")
 }
+
+// A reference stored without a ReferenceTypeID has no type, so Browse must
+// leave it out instead of failing.
+func TestBrowseReferenceWithoutType(t *testing.T) {
+	s := New()
+	ns := NewNodeNameSpace(s, "test")
+	child := ns.AddNewVariableNode("child", int32(1))
+	target := ua.NewExpandedNodeID(child.ID(), "", 0)
+	holder := ns.AddNode(NewNode(ua.NewStringNodeID(ns.ID(), "holder"), nil, References{
+		{IsForward: true, NodeID: target},
+		{ReferenceTypeID: ua.NewNumericNodeID(0, id.HasComponent), IsForward: true, NodeID: target},
+	}, nil))
+
+	res := callBrowse(t, &ViewService{srv: s}, holder.ID(), 0)
+	require.Equal(t, ua.StatusGood, res.StatusCode)
+	require.Len(t, res.References, 1)
+	require.Equal(t, uint32(id.HasComponent), res.References[0].ReferenceTypeID.IntID())
+}
