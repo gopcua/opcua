@@ -23,15 +23,11 @@
       "groupSlug": "all-deps"
     },
     {
-      "description": "Keep the go directive at the newest stable Go. Prereleases such as go1.28rc1 are never proposed. Go ships security fixes as releases, and GitHub's advisories cannot be relied on to route them, so a new Go release proposes its bump at once",
+      "description": "The go directive is the oldest Go gopcua supports, not the Go it is built with. It is raised by hand when a Go release leaves support, or by go mod tidy when a dependency needs a newer Go",
       "matchManagers": ["gomod"],
       "matchDepNames": ["go"],
       "matchDepTypes": ["golang"],
-      "rangeStrategy": "bump",
-      "groupName": "golang",
-      "groupSlug": "golang",
-      "minimumReleaseAge": null,
-      "schedule": ["at any time"]
+      "enabled": false
     },
     {
       "matchManagers": ["github-actions"],
