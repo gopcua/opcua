@@ -225,9 +225,11 @@ func (ns *NodeNameSpace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 		r := n.refs[i]
 		// A reference with no target NodeID names no node to describe: the
 		// TypeDefinition the response carries is resolved from the target
-		// it names. The other nil fields encode as their null values, so
-		// they pass through to the client.
-		if r.NodeID == nil || r.NodeID.NodeID == nil {
+		// it names. A reference with no ReferenceTypeID is not a reference:
+		// OPC 10000-3 §4.4.4 defines references as instances of
+		// ReferenceTypes. The other nil fields encode as their null values,
+		// so they pass through to the client.
+		if r.NodeID == nil || r.NodeID.NodeID == nil || r.ReferenceTypeID == nil {
 			continue
 		}
 
