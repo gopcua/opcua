@@ -49,12 +49,8 @@ import (
 )
 
 func TestDiscoveryChannelOfASecureOnlyServer_Part4_554(t *testing.T) {
-	const (
-		portSecureOnly = 48678
-		portWithNone   = 48679
-	)
-
 	srvCert, srvKey := genSelfSignedCert(t, "urn:gopcua:conformance:server")
+	portSecureOnly := freeLocalhostPort(t)
 
 	secureOnly := server.New(
 		server.EnableSecurity("Basic256Sha256", ua.MessageSecurityModeSignAndEncrypt),
@@ -66,6 +62,8 @@ func TestDiscoveryChannelOfASecureOnlyServer_Part4_554(t *testing.T) {
 	require.NoError(t, secureOnly.Start(context.Background()))
 	defer secureOnly.Close()
 
+	// Picked after the first server binds its port, so the two differ.
+	portWithNone := freeLocalhostPort(t)
 	withNone := server.New(
 		server.EnableSecurity("None", ua.MessageSecurityModeNone),
 		server.EnableSecurity("Basic256Sha256", ua.MessageSecurityModeSignAndEncrypt),

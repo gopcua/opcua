@@ -382,6 +382,23 @@ func (s *Server) monitorConnections(ctx context.Context) {
 	}
 }
 
+// applicationDescription describes the server for its endpoints and for
+// FindServers.
+func (s *Server) applicationDescription() *ua.ApplicationDescription {
+	return &ua.ApplicationDescription{
+		ApplicationURI: s.cfg.applicationURI,
+		ProductURI:     "urn:github.com:gopcua:server",
+		ApplicationName: &ua.LocalizedText{
+			EncodingMask: ua.LocalizedTextText,
+			Text:         s.cfg.applicationName,
+		},
+		ApplicationType:     ua.ApplicationTypeServer,
+		GatewayServerURI:    "",
+		DiscoveryProfileURI: "",
+		DiscoveryURLs:       s.URLs(),
+	}
+}
+
 // initEndpoints builds the endpoint list from the server's configuration
 func (s *Server) initEndpoints() {
 	var endpoints []*ua.EndpointDescription
@@ -390,20 +407,9 @@ func (s *Server) initEndpoints() {
 			secLevel := uapolicy.SecurityLevel(sec.secPolicy, sec.secMode)
 
 			ep := &ua.EndpointDescription{
-				EndpointURL:   url, // todo: be able to listen on multiple adapters
-				SecurityLevel: secLevel,
-				Server: &ua.ApplicationDescription{
-					ApplicationURI: s.cfg.applicationURI,
-					ProductURI:     "urn:github.com:gopcua:server",
-					ApplicationName: &ua.LocalizedText{
-						EncodingMask: ua.LocalizedTextText,
-						Text:         s.cfg.applicationName,
-					},
-					ApplicationType:     ua.ApplicationTypeServer,
-					GatewayServerURI:    "",
-					DiscoveryProfileURI: "",
-					DiscoveryURLs:       s.URLs(),
-				},
+				EndpointURL:         url, // todo: be able to listen on multiple adapters
+				SecurityLevel:       secLevel,
+				Server:              s.applicationDescription(),
 				ServerCertificate:   s.cfg.certificate,
 				SecurityMode:        sec.secMode,
 				SecurityPolicyURI:   sec.secPolicy,

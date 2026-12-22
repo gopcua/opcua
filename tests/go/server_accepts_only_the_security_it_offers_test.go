@@ -62,13 +62,9 @@ import (
 )
 
 func TestServerAcceptsOnlyOfferedSecurity_Part4_562(t *testing.T) {
-	const (
-		portSignAndEncryptOnly = 48676
-		portWithNone           = 48677
-	)
-
 	srvCert, srvKey := genSelfSignedCert(t, "urn:gopcua:conformance:server")
 	cliCert, cliKey := genSelfSignedCert(t, "urn:gopcua:conformance:client")
+	portSignAndEncryptOnly := freeLocalhostPort(t)
 
 	signAndEncryptOnly := server.New(
 		server.EnableSecurity("Basic256Sha256", ua.MessageSecurityModeSignAndEncrypt),
@@ -80,6 +76,8 @@ func TestServerAcceptsOnlyOfferedSecurity_Part4_562(t *testing.T) {
 	require.NoError(t, signAndEncryptOnly.Start(context.Background()))
 	defer signAndEncryptOnly.Close()
 
+	// Picked after the first server binds its port, so the two differ.
+	portWithNone := freeLocalhostPort(t)
 	withNone := server.New(
 		server.EnableSecurity("None", ua.MessageSecurityModeNone),
 		server.EnableSecurity("Basic256Sha256", ua.MessageSecurityModeSignAndEncrypt),

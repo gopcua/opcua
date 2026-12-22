@@ -257,7 +257,7 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 		for i := range n.refs {
 			r := n.refs[i]
 			if r.ReferenceTypeID == nil {
-				log.Printf("reftypeid was nil!")
+				continue
 			}
 			if r.ReferenceTypeID.IntID() == id.HasTypeDefinition && r.IsForward {
 				return r.NodeID

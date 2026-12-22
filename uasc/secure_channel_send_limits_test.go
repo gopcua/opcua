@@ -52,8 +52,10 @@ func TestSendRequestAboveServerLimitsIsRejected_Part6_7124(t *testing.T) {
 			defer peer.Close()
 			s.activeInstance.maxBodySize = 65535 - msgChunkPrefixLen
 
+			seq := s.sendSequenceNumber
 			_, err := s.sendAsyncWithTimeout(context.Background(), bigReadRequest(), 1, s.activeInstance, nil, false, time.Second)
 			require.Equal(t, ua.StatusBadRequestTooLarge, err)
+			require.Equal(t, seq, s.sendSequenceNumber, "a refused request must not use a SequenceNumber")
 			assertNothingSent(t, peer)
 		})
 	}

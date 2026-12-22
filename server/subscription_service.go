@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/gopcua/opcua/errors"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
 )
@@ -605,14 +607,29 @@ func (s *Subscription) run() {
 			DiagnosticInfos:          []*ua.DiagnosticInfo{},
 		}
 		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil {
-			// The channel of this publish request is gone (the client reconnected
-			// or went away). Keep the notifications and their sequence number for
-			// the next publish request, so the client sees no gap; the
-			// subscription only expires via the lifetime counter.
+			// Either way the sequence number goes back, so the client sees
+			// no gap.
 			s.SequenceID--
 			if s.SequenceID == 0 {
 				s.SequenceID = ^uint32(0)
 			}
+			if errors.Is(err, ua.StatusBadEncodingError) {
+				// A notification in this batch cannot be encoded, and it
+				// would fail every later publish too: drop the batch and
+				// answer the publish request.
+				if s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Error(fmt.Sprintf("dropping %d notifications for subscription #%d: %v", len(publishQueue), s.ID, err))
+				}
+				publishQueue = make(map[uint32]*ua.MonitoredItemNotification)
+				fault := &ua.ServiceFault{ResponseHeader: responseHeader(pubreq.Req.RequestHeader.RequestHandle, ua.StatusBadEncodingError)}
+				if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, fault); err != nil && s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+				}
+				continue
+			}
+			// The channel of this publish request is gone (the client reconnected
+			// or went away). Keep the notifications for the next publish
+			// request; the subscription only expires via the lifetime counter.
 			if s.srv.srv.cfg.logger != nil {
 				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
 			}

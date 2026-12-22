@@ -27,9 +27,7 @@ func (s *DiscoveryService) FindServers(sc *uasc.SecureChannel, r ua.Request, req
 
 	response := &ua.FindServersResponse{
 		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
-		Servers: []*ua.ApplicationDescription{
-			s.srv.Endpoints()[0].Server,
-		},
+		Servers:        []*ua.ApplicationDescription{s.srv.applicationDescription()},
 	}
 
 	return response, nil

@@ -27,6 +27,9 @@ type opnTestResponse struct {
 	policy  string
 	cert    []byte
 	signKey *rsa.PrivateKey
+	// after delays the response, so that it can arrive after the client
+	// gave up on its request.
+	after time.Duration
 }
 
 // opnTestServer accepts one connection, answers the Hello, and answers each
@@ -135,6 +138,7 @@ func opnTestServer(t *testing.T, ln net.Listener, serverKey *rsa.PrivateKey, cli
 				if out, err = inst.signAndEncrypt(m, out); err != nil {
 					return err
 				}
+				time.Sleep(r.after)
 				if _, err := srv.Write(out); err != nil {
 					return err
 				}
@@ -607,4 +611,41 @@ func opnResponseInstance(r opnTestResponse, clientCert []byte) (*channelInstance
 	}
 	cfg := &Config{SecurityMode: mode, SecurityPolicyURI: r.policy}
 	return &channelInstance{sc: &SecureChannel{cfg: cfg}, algo: algo}, nil
+}
+
+// An OPN response that arrives after Open gave up on it is read while Open
+// clears the instance it opened with. The race detector fails this test
+// when the two are not ordered.
+func TestOPNResponseAfterOpenTimedOut(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	endpoint := "opc.tcp://" + ln.Addr().String()
+
+	served := opnTestServer(t, ln, nil, nil, opnTestResponse{policy: ua.SecurityPolicyURINone, after: time.Second})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := uacp.Dial(ctx, endpoint)
+	require.NoError(t, err)
+	defer conn.Close()
+	cfg := &Config{
+		SecurityPolicyURI: ua.SecurityPolicyURINone,
+		SecurityMode:      ua.MessageSecurityModeNone,
+		RequestTimeout:    100 * time.Millisecond,
+		Lifetime:          3600000,
+	}
+	sc, err := NewSecureChannel(endpoint, conn, cfg, make(chan error, 8))
+	require.NoError(t, err)
+	defer sc.Close()
+
+	require.ErrorIs(t, sc.Open(ctx), ua.StatusBadTimeout)
+	select {
+	case err := <-served:
+		require.NoError(t, err, "fake server")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the fake server")
+	}
+	// give the dispatcher time to read the late response
+	time.Sleep(200 * time.Millisecond)
 }

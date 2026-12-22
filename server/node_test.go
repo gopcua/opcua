@@ -86,3 +86,13 @@ func TestNamespaceAttributeMissingNodeClassReturnsBadAttributeIDInvalid(t *testi
 		require.Equal(t, ua.StatusBadAttributeIDInvalid, dv.Status)
 	})
 }
+
+// DataType skips a reference without a ReferenceTypeID and still finds the
+// HasTypeDefinition reference after it.
+func TestDataTypeSkipsReferenceWithoutType(t *testing.T) {
+	n := NewNode(ua.NewNumericNodeID(2, 1), nil, References{
+		{IsForward: true, NodeID: ua.NewExpandedNodeID(ua.NewNumericNodeID(2, 2), "", 0)},
+		{ReferenceTypeID: ua.NewNumericNodeID(0, id.HasTypeDefinition), IsForward: true, NodeID: ua.NewExpandedNodeID(ua.NewNumericNodeID(0, id.BaseDataVariableType), "", 0)},
+	}, nil)
+	require.Equal(t, uint32(id.BaseDataVariableType), n.DataType().NodeID.IntID())
+}

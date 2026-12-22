@@ -6,18 +6,19 @@
 // is notified of the value that was written.
 //
 // The clause is the same Go one the SetValue row scores: the package
-// comment of server/namespace_map.go:19, "To notify subscribers of
+// comment of server/namespace_map.go, "To notify subscribers of
 // changes, be sure to call ChangeNotification(key) after changing the
-// value". SetAttribute
-// (server/namespace_map.go:339) holds the namespace lock across the
-// write and the notification (server/namespace_map.go:357), and the
-// notification is delivered by MonitoredItemService.ChangeNotification
-// (server/monitored_item_service.go:100), which reads the new value back
-// through the namespace's own Attribute method on the calling goroutine
-// (server/monitored_item_service.go:130). Any lock a fix puts in
-// Attribute is therefore a lock SetAttribute's caller already holds, and
-// sync.RWMutex forbids the re-entry: "Note that this prohibits recursive
-// read-locking" (go/src/sync/rwmutex.go). The specification's nearest
+// value". The notification is delivered by
+// MonitoredItemService.ChangeNotification
+// (server/monitored_item_service.go), which reads the new value back
+// through the namespace's own Attribute method on the calling goroutine,
+// and Attribute takes the namespace lock around each read of the map. A
+// SetAttribute that held the lock across the write and the notification -
+// as it did until https://github.com/gopcua/opcua/pull/885 - would
+// therefore deadlock: Attribute's RLock would wait for the writer the
+// same goroutine already is, the writer half of what sync.RWMutex's note
+// on recursive read-locking (go/src/sync/rwmutex.go) warns about. SetAttribute now releases the
+// lock before it notifies. The specification's nearest
 // clause is OPC 10000-3 §5.6.2 8.58, "In general Atomicity is expected of
 // OPC UA read and write operations" - descriptive rather than a shall,
 // and not checkable in this tree.
@@ -53,12 +54,13 @@
 // for an Int32 inside a Variant that this one could name; README.md
 // says what would change that. It also asserts nothing about
 // concurrent readers: that is read_while_writing_is_race_free_test.go.
-// gopcua passes this row as it stands: measured 2026-11-06 with go test
+// gopcua passes this row as it stands: measured 2026-12-21 with go test
 // -count=1 -race -run TestSetAttributeOnASubscribedTagReturns
-// ./tests/server/, which passed in 1.45s because Attribute takes no
-// lock today; the same measurement with an RLock added to
-// MapNamespace.Attribute wedges this call site too - measured
-// 2026-11-06, the row failed in 36.82s with "the client's Write on a
+// ./tests/server/, which passed in 1.57s. Measured 2026-11-06 on the
+// tree before https://github.com/gopcua/opcua/pull/885, it passed in
+// 1.45s because Attribute took no lock; with an RLock over all of
+// MapNamespace.Attribute added to that tree, the row failed in 36.82s
+// with "the client's Write on a
 // subscribed tag did not return within 5s", the deadline's failure line
 // plus the ~30s cleanup lag README.md measures - which is the
 // regression this row exists to catch.

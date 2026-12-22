@@ -6,6 +6,7 @@ package uasc
 
 import (
 	"math"
+	runtimedebug "runtime/debug"
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
@@ -109,7 +110,7 @@ func (m *Message) Decode(b []byte) (int, error) {
 	}
 	pos += n
 
-	m.TypeID, m.Service, err = ua.DecodeService(b[pos:])
+	m.TypeID, m.Service, err = decodeService(b[pos:])
 	return len(b), err
 }
 
@@ -121,7 +122,20 @@ func (m *Message) Encode() ([]byte, error) {
 	return chunks[0], nil
 }
 
-func (m *Message) EncodeChunks(maxBodySize uint32) ([][]byte, error) {
+// EncodeChunks encodes the message into chunks of at most maxBodySize bytes
+// of body each. A panic in the encoder is returned as an error that wraps
+// ua.StatusBadEncodingError.
+func (m *Message) EncodeChunks(maxBodySize uint32) (chunks [][]byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			chunks = nil
+			err = errors.Errorf("encoding %T panicked: %v: %w\n%s", m.Service, r, ua.StatusBadEncodingError, runtimedebug.Stack())
+		}
+	}()
+	return m.encodeChunks(maxBodySize)
+}
+
+func (m *Message) encodeChunks(maxBodySize uint32) ([][]byte, error) {
 	dataBody := ua.NewBuffer(nil)
 	dataBody.WriteStruct(m.TypeID)
 	dataBody.WriteStruct(m.Service)
@@ -191,4 +205,17 @@ func (m *Message) EncodeChunks(maxBodySize uint32) ([][]byte, error) {
 	default:
 		return nil, errors.Errorf("invalid message type %q", m.Header.MessageType)
 	}
+}
+
+// decodeService calls ua.DecodeService and returns a panic in the decoder
+// as an error that wraps ua.StatusBadDecodingError, so that a message the
+// decoder cannot handle fails only the channel it arrived on.
+func decodeService(b []byte) (typeID *ua.ExpandedNodeID, body any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			typeID, body = nil, nil
+			err = errors.Errorf("decoding the message panicked: %v: %w\n%s", r, ua.StatusBadDecodingError, runtimedebug.Stack())
+		}
+	}()
+	return ua.DecodeService(b)
 }
