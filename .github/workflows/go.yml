@@ -91,7 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [depot-ubuntu-24.04, depot-windows-2025-4]
-        go: ["1.23.x", "1.24.x"]
+        go: ["1.26.x", "1.27.x"]
 
     steps:
       - name: Check out code into the Go module directory
@@ -150,7 +150,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.24.x"
+          go-version: "1.27.x"
           # Depot shares one cache across all branches of the repository, so a
           # pull request from a fork must not write a cache that main restores.
           cache: ${{ github.event_name != 'pull_request' }}
@@ -179,7 +179,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.24.x"
+          go-version: "1.27.x"
           # Depot shares one cache across all branches of the repository, so a
           # pull request from a fork must not write a cache that main restores.
           cache: ${{ github.event_name != 'pull_request' }}
