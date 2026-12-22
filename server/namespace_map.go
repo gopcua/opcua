@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -17,6 +18,8 @@ import (
 // It (currently) supports ints, floats, strings, and timestamps. No maps inside of maps and no arrays.
 //
 // To notify subscribers of changes, be sure to call ChangeNotification(key) after changing the value.
+// Do not hold Mu while calling ChangeNotification: the notification reads the
+// value back through Attribute, which takes Mu itself.
 // To be notified of changes from the opc-ua server to the map, receive on ExternalNotification channel
 type MapNamespace struct {
 	srv  *Server
@@ -44,13 +47,16 @@ func (s *MapNamespace) GetValue(key string) any {
 // to the OPC server
 func (s *MapNamespace) SetValue(key string, value any) {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
 	s.Data[key] = value
+	s.Mu.Unlock()
+	// Not under Mu: the notification reads the value back through
+	// Attribute, which takes Mu itself.
 	s.ChangeNotification(key)
 }
 
 // This function is used to notify OPC UA subscribers if a key was changed without using the
-// SetValue() function
+// SetValue() function. Do not hold Mu while calling it: with a subscriber on
+// the key, it deadlocks, and the server stops answering every client.
 func (s *MapNamespace) ChangeNotification(key string) {
 	s.srv.ChangeNotification(ua.NewStringNodeID(s.id, key))
 }
@@ -175,7 +181,10 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 	var err error
 	if ns.srv.cfg.logger != nil {
 		ns.srv.cfg.logger.Debug("Read req for %s", key)
-		ns.srv.cfg.logger.Debug("'%s' Data at read: %v", ns.name, ns.Data)
+		ns.Mu.RLock()
+		data := fmt.Sprint(ns.Data)
+		ns.Mu.RUnlock()
+		ns.srv.cfg.logger.Debug("'%s' Data at read: %s", ns.name, data)
 	}
 
 	// because our data is native go types we don't have any of the ua "attributes" attached to it.
@@ -192,7 +201,9 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 	case ua.AttributeIDValue:
 		dv.Status = ua.StatusOK
 		dv.EncodingMask |= ua.DataValueValue
+		ns.Mu.RLock()
 		v, ok := ns.Data[key]
+		ns.Mu.RUnlock()
 		if !ok {
 			return &ua.DataValue{
 				EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
@@ -253,7 +264,9 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 	case ua.AttributeIDDataType:
 		dv.Status = ua.StatusOK
 		dv.EncodingMask |= ua.DataValueValue
+		ns.Mu.RLock()
 		v := ns.Data[key]
+		ns.Mu.RUnlock()
 		switch v.(type) {
 		case string:
 			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 12))
@@ -338,21 +351,22 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 
 func (s *MapNamespace) SetAttribute(node *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
 
+	key := node.StringID()
+
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
 	if s.srv.cfg.logger != nil {
 		s.srv.cfg.logger.Debug("'%s' Data pre-write: %v", s.name, s.Data)
 	}
-
-	key := node.StringID()
-
 	// we would normally look up the node in our actual address space, but since that's dumb, we're just
 	// going to use the node id directly to look it up from our data map.
 	if attr == ua.AttributeIDValue {
 		v := val.Value.Value()
 		s.Data[key] = v
 	}
+	s.Mu.Unlock()
 
+	// Not under Mu: the notification reads the value back through
+	// Attribute, which takes Mu itself.
 	// notify the opc ua server the value has changed.
 	s.srv.ChangeNotification(node)
 	// notify the non-opc application the value has changed.

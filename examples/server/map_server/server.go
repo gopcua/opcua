@@ -190,11 +190,12 @@ func main() {
 		for {
 			updates++
 			num++
-			// you can manually lock and change the value, then manually trigger the change notification
+			// you can manually lock and change the value, then unlock and
+			// trigger the change notification
 			myMapNamespace1.Mu.Lock()
 			myMapNamespace1.Data["Tag2"] = num
-			myMapNamespace1.ChangeNotification("Tag2")
 			myMapNamespace1.Mu.Unlock()
+			myMapNamespace1.ChangeNotification("Tag2")
 			if updates == 10 {
 				// or you can do it with the built-in functions.
 				// which handles the locking and triggering
