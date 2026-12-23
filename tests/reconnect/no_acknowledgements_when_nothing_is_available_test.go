@@ -7,9 +7,9 @@
 // not acknowledge sequence numbers." Conformance unit 744/2284, Subscription
 // Client Basic, stops at the rule this clause is the exception to —
 // "Acknowledge received Notifications with subsequent Publish requests" — so
-// a client that implements the unit and nothing else violates this clause;
-// while knownBug stands this row logs such a client green beside gopcua
-// rather than failing it.
+// a client that implements the unit and nothing else violates this clause,
+// and the row fails it. gopcua passes: the client sends no acknowledgement
+// while the latest list the server reported for the subscription is empty.
 //
 // The one other row that reads acknowledgements is
 // acknowledgements_resume_after_one_is_rejected_test.go, and its clause is
@@ -34,10 +34,8 @@
 // ua_client_subscriptions.c queues an acknowledgement only for a sequence
 // number in that response's own availableSequenceNumbers. node-opcua
 // 2.187.19 acknowledges anyway, measured here: client_publish_engine.js
-// reads the available list only in a commented-out line. While knownBug
-// stands that is the same green log gopcua earns, so the row cannot tell
-// them apart; it becomes the row's declared exception once knownBug is
-// deleted. Eclipse Milo and UA-.NETStandard were not read.
+// reads the available list only in a commented-out line; that is the row's
+// declared exception. Eclipse Milo and UA-.NETStandard were not read.
 
 package reconnect
 
@@ -47,12 +45,6 @@ import (
 )
 
 func TestNoAcknowledgementsWhenNothingIsAvailable(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged in
-	// place of a failure. ../README.md says when to delete it. It carries no
-	// issue link because it is not the reconnect defect the other knownBug
-	// rows link.
-	const knownBug = "the client acknowledges every notification it is given and never reads the server's availableSequenceNumbers, so it acknowledges to a server that has just said it keeps nothing"
-
 	control := runScenario(runOptions{AdvertisesSentSequence: true})
 
 	if why := setupFailed(control); why != "" {
@@ -74,15 +66,6 @@ func TestNoAcknowledgementsWhenNothingIsAvailable(t *testing.T) {
 	acked := acknowledgementsSent(run)
 
 	switch {
-	case len(acked) > 0 && knownBug != "":
-		t.Logf("known bug: %s (it acknowledged %v, and the server said on every answer that it "+
-			"keeps nothing)", knownBug, acked)
-	case len(acked) == 0 && knownBug != "":
-		t.Errorf("this now passes (the client acknowledged nothing to a server that advertised "+
-			"nothing, having acknowledged %v to one that advertised what it sent) - delete the "+
-			"knownBug constant, every arm that reads it, and anything only those "+
-			"arms used, in the commit that fixed it",
-			acknowledgementsSent(control))
 	case len(acked) == 0:
 		t.Logf("the client acknowledged nothing to a server that advertised nothing, having "+
 			"acknowledged %v to one that advertised what it sent",
