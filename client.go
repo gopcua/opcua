@@ -174,6 +174,20 @@ type Client struct {
 	// for all active subscriptions.
 	pendingAcks []*ua.SubscriptionAcknowledgement
 
+	// availSeqs holds, per subscription, the availableSequenceNumbers the
+	// server reported in its most recent PublishResponse (Part 4, 5.14.5.2)
+	// or TransferSubscriptions result (Part 4, 5.14.7.2). sendPublishRequest
+	// drops the pending acknowledgements of a subscription whose entry is
+	// empty or missing: an empty list means the server keeps no
+	// retransmission queue and asks for no acknowledgements, and a missing
+	// entry means the client forgot the subscription, so the server can no
+	// longer accept its acknowledgements — some servers, e.g. KEPServerEX V6,
+	// close the transport when asked to acknowledge a sequence number they no
+	// longer retain, which turns one stale acknowledgement into a reconnect.
+	// Entries are recorded only for subscriptions in subs and are deleted
+	// with them.
+	availSeqs map[uint32][]uint32
+
 	// publishPaused is the single source of truth for whether the subscription
 	// publish loop should be running. pauseSubscriptions/resumeSubscriptions
 	// only ever store true/false here.
@@ -255,6 +269,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		sechanErr:   make(chan error, 1),
 		subs:        make(map[uint32]*Subscription),
 		pendingAcks: make([]*ua.SubscriptionAcknowledgement, 0),
+		availSeqs:   make(map[uint32][]uint32),
 		wakech:      make(chan struct{}, 1),
 		stateCh:     cfg.stateCh,
 		stateFunc:   cfg.stateFunc,
@@ -611,6 +626,11 @@ func (c *Client) monitor(ctx context.Context) {
 							// otherwise, try a republish for the subscriptions that were transferred
 							// and recreate the rest.
 							subsToRepublish, subsToRecreate, availableSeqs = splitTransferredSubscriptions(dlog, subIDs, res.Results)
+							// The reports recorded from Publish responses are stale
+							// by now: the queue may have changed while the connection
+							// was down, and the transfer results say what each
+							// transferred subscription still has.
+							c.recordTransferredSeqs(availableSeqs)
 						}
 
 						action = restoreSubscriptions
