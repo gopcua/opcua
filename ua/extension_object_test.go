@@ -246,3 +246,59 @@ func TestExtensionObjectEmptyBodyOfValueRegisteredType(t *testing.T) {
 	require.Nil(t, e.Value)
 	require.Nil(t, e.Body())
 }
+
+// OPC 10000-6 §5.2.2.15: an XML body is the UTF-8 XmlElement and the Length
+// is its only length prefix. The OPC Foundation .NET stack sends these, for
+// example in the Variant arrays of its reference Sample Server.
+func TestExtensionObjectXML(t *testing.T) {
+	xml := XMLElement("<a>b</a>")
+	RunCodecTest(t, []CodecTestCase{
+		{
+			Name: "xml-body",
+			Struct: &ExtensionObject{
+				EncodingMask: ExtensionObjectXML,
+				TypeID:       NewFourByteExpandedNodeID(2, 5000),
+				Value:        &xml,
+			},
+			Bytes: []byte{
+				// TypeID
+				0x01, 0x02, 0x88, 0x13,
+				// EncodingMask
+				0x02,
+				// Length
+				0x08, 0x00, 0x00, 0x00,
+				// Body: the XML itself, no second length prefix
+				0x3c, 0x61, 0x3e, 0x62, 0x3c, 0x2f, 0x61, 0x3e,
+			},
+		},
+	})
+
+	// The decoder must consume exactly the body, so what follows the
+	// extension object in a Variant array still decodes.
+	t.Run("in a variant array", func(t *testing.T) {
+		b := []byte{
+			// Variant: array of Variant, 2 elements
+			0x98, 0x02, 0x00, 0x00, 0x00,
+			// element 0: ExtensionObject with an XML body
+			0x16, 0x01, 0x02, 0x88, 0x13, 0x02, 0x08, 0x00, 0x00, 0x00,
+			0x3c, 0x61, 0x3e, 0x62, 0x3c, 0x2f, 0x61, 0x3e,
+			// element 1: Int32 7
+			0x06, 0x07, 0x00, 0x00, 0x00,
+		}
+		v := new(Variant)
+		n, err := v.Decode(b)
+		require.NoError(t, err)
+		require.Equal(t, len(b), n)
+		vs, ok := v.Value().([]*Variant)
+		require.True(t, ok, "%T", v.Value())
+		require.Len(t, vs, 2)
+		eo, ok := vs[0].Value().(*ExtensionObject)
+		require.True(t, ok, "%T", vs[0].Value())
+		require.Equal(t, &xml, eo.Value)
+		require.Equal(t, int32(7), vs[1].Value())
+
+		out, err := v.Encode()
+		require.NoError(t, err)
+		require.Equal(t, b, out)
+	})
+}
