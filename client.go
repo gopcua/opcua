@@ -732,7 +732,19 @@ func (c *Client) Dial(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the session and the secure channel.
+// Close closes the session and the secure channel, cancels the reconnect
+// monitor and the publish loop, and waits for both loops to end, bounded by
+// ctx. Waiting is what stops a StateChangedFunc call, or a state sent on the
+// state channel, from following Close out: a loop caught in either is still
+// inside the client until it ends.
+//
+// If ctx ends before the loops do, Close returns ctx.Err() and leaves them
+// running, and a callback or a state may still arrive afterwards.
+//
+// Close must not be called from inside StateChangedFunc: the callback runs
+// on the monitor goroutine, one of the loops Close waits for, so Close would
+// wait for its own caller and return only when ctx ends — with a ctx that
+// never ends, never.
 func (c *Client) Close(ctx context.Context) error {
 	stats.Client().Add("Close", 1)
 
@@ -766,11 +778,12 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 
 	// Wait for the reconnect monitor and the publish loop to end, bounded
-	// by ctx. Cancelled above, they end promptly (every step they block in
-	// honours their ctx); without the wait one caught mid-step ran on past
-	// Close and could still call back into the caller — OnSessionAbandoned
-	// with the session its cancelled restore gave up, StateChangedFunc —
-	// after the caller had torn its own side down.
+	// by ctx. Cancelled above, they end promptly: every step they block in
+	// honours their ctx, except the republish walk's pacing sleep, whose
+	// one second is the longest the wait can outlast the cancel by itself.
+	// Without the wait a loop caught mid-step ran on past Close and could
+	// still call back into the caller — StateChangedFunc, a state on the
+	// state channel — after the caller had torn its own side down.
 	done := make(chan struct{})
 	go func() {
 		c.loops.Wait()
@@ -779,6 +792,16 @@ func (c *Client) Close(ctx context.Context) error {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		// The loops may have ended together with ctx; a Close whose loops
+		// ended reports that and not the ctx that expired beside them.
+		select {
+		case <-done:
+		default:
+			// The loops are still running and may still call back into the
+			// caller after Close has returned; say so rather than report a
+			// close that did not happen.
+			return ctx.Err()
+		}
 	}
 
 	return nil
