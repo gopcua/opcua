@@ -8,11 +8,14 @@
 // defect with no clause behind it. It sits in this package because the
 // loop that outlives Close is the reconnect monitor the other rows score,
 // and gopcua's own documentation of Close is the contract it holds the
-// library to. The application-visible outcome is the one asserted: on main Close cancels
-// the monitor and returns at once, so a monitor caught in the middle of a
-// step goes on running after Close has returned, and a StateChangedFunc or
-// a state on the state channel can arrive after the application has
-// released everything it kept around the client.
+// library to. The application-visible outcome is the one asserted: Close
+// holds off returning while the monitor is inside the application's
+// callback, and no callback follows it out. Until the fix for
+// https://github.com/gopcua/opcua/pull/920 Close cancelled the loops and
+// returned at once, so a monitor caught in the middle of a step went on
+// running after Close had returned, and a StateChangedFunc or a state on
+// the state channel could arrive after the application had released
+// everything it kept around the client.
 //
 // Neighbouring rows: data_resumes_after_reconnect_test.go and
 // republish_after_reconnect_test.go score the monitor while it runs; this
@@ -65,9 +68,9 @@ import (
 )
 
 func TestCloseWaitsForTheReconnectMonitor(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged in
-	// place of a failure. ../README.md says when to delete it.
-	const knownBug = "Close cancels the reconnect monitor and the publish loop and returns at once, so a monitor caught mid-step runs on after Close has returned and can still call into the application"
+	// gopcua did not do this until the fix for
+	// https://github.com/gopcua/opcua/pull/920; ../README.md says which
+	// pull request closed it.
 
 	// heldBound is how long the row gives Close to return while the
 	// monitor is still held inside the application's callback. A Close
@@ -83,9 +86,10 @@ func TestCloseWaitsForTheReconnectMonitor(t *testing.T) {
 	// to hide.
 	const closeBound = 5 * time.Second
 	// lateCallbackBound is how long the row watches for a callback after
-	// Close has returned. On main the monitor's own deferred Closed state
-	// arrives within instants of the release; the bound is the window the
-	// row refuses to look away in.
+	// Close has returned. A Close that does not wait delivers the monitor's
+	// own deferred Closed state within instants of the release, after
+	// Close has returned; the bound is the window the row refuses to look
+	// away in.
 	const lateCallbackBound = 2 * time.Second
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -196,14 +200,6 @@ late:
 	}
 
 	switch {
-	case (returnedWhileHeld || lateCallback) && knownBug != "":
-		t.Logf("known bug: %s (Close returned while the monitor was held inside the "+
-			"application's callback: %v; a state callback arrived after Close returned: %v)",
-			knownBug, returnedWhileHeld, lateCallback)
-	case !returnedWhileHeld && !lateCallback && knownBug != "":
-		t.Errorf("this now passes (Close held off returning until the monitor ended and " +
-			"no callback followed it out) - delete the knownBug constant, every arm that " +
-			"reads it, and anything only those arms used, in the commit that fixed it")
 	case returnedWhileHeld && lateCallback:
 		t.Errorf("Close returned while the reconnect monitor was still inside the " +
 			"application's StateChangedFunc, and a state callback arrived after Close " +
