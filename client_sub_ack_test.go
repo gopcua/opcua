@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/gopcua/opcua/ua"
+	"github.com/stretchr/testify/require"
 )
 
 func testAck(sub, seq uint32) *ua.SubscriptionAcknowledgement {
@@ -12,120 +13,108 @@ func testAck(sub, seq uint32) *ua.SubscriptionAcknowledgement {
 }
 
 func TestRecordAvailSeqs(t *testing.T) {
-	c := &Client{availSeqs: map[uint32]map[uint32]struct{}{}}
-
-	c.recordAvailSeqs_NeedsSubMuxLock(&ua.PublishResponse{
-		SubscriptionID: 7, AvailableSequenceNumbers: []uint32{3, 4},
-	})
-	if _, ok := c.availSeqs[7][4]; !ok {
-		t.Fatal("sequence number advertised by the server was not recorded")
+	c := &Client{
+		subs:      map[uint32]*Subscription{7: {SubscriptionID: 7}},
+		availSeqs: map[uint32][]uint32{},
 	}
 
-	// A later response replaces the set: it describes the server's current
-	// retransmission queue, it is not cumulative.
-	c.recordAvailSeqs_NeedsSubMuxLock(&ua.PublishResponse{
-		SubscriptionID: 7, AvailableSequenceNumbers: []uint32{5},
-	})
-	if _, ok := c.availSeqs[7][3]; ok {
-		t.Fatal("stale sequence number kept: we would ack something the server dropped")
-	}
-	if _, ok := c.availSeqs[7][5]; !ok {
-		t.Fatal("new sequence number was not recorded")
-	}
+	c.recordAvailSeqs_NeedsSubMuxLock(7, []uint32{3, 4})
+	require.Equal(t, []uint32{3, 4}, c.availSeqs[7])
 
-	// Servers that retain nothing report an empty list.
-	c.recordAvailSeqs_NeedsSubMuxLock(&ua.PublishResponse{
-		SubscriptionID: 7, AvailableSequenceNumbers: nil,
-	})
-	if len(c.availSeqs[7]) != 0 {
-		t.Fatalf("empty list should record an empty set, got %v", c.availSeqs[7])
-	}
+	// A later report replaces the earlier one: it describes the server's
+	// current retransmission queue, it is not cumulative.
+	c.recordAvailSeqs_NeedsSubMuxLock(7, []uint32{5})
+	require.Equal(t, []uint32{5}, c.availSeqs[7])
+
+	// A server that retains nothing reports the empty list.
+	c.recordAvailSeqs_NeedsSubMuxLock(7, nil)
+	require.Empty(t, c.availSeqs[7])
+
+	// A subscription the client does not have is not recorded, so the map
+	// holds no entry for a subscription that was never registered or was
+	// forgotten.
+	c.recordAvailSeqs_NeedsSubMuxLock(9, []uint32{1})
+	require.NotContains(t, c.availSeqs, 9)
 }
 
 func TestFilterAcks(t *testing.T) {
-	t.Run("does not infer from absence", func(t *testing.T) {
-		// The number is not listed, but the list is not empty either. A server may
-		// list it in a later response, so dropping here would leave it
-		// unacknowledged forever.
+	t.Run("sends acks while the server reports a non-empty queue", func(t *testing.T) {
 		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{7: {4: {}}},
+			availSeqs:   map[uint32][]uint32{7: {4}},
 			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3), testAck(7, 4)},
 		}
-		if got := c.filterAcks_NeedsSubMuxLock(); len(got) != 2 {
-			t.Fatalf("nothing may be dropped while the list is non-empty, got %+v", got)
-		}
+		require.Equal(t, []*ua.SubscriptionAcknowledgement{testAck(7, 3), testAck(7, 4)},
+			c.filterAcks_NeedsSubMuxLock())
 	})
 
-	t.Run("drops when the server retains nothing", func(t *testing.T) {
+	t.Run("drops acks when the server retains nothing", func(t *testing.T) {
+		// Part 4, 5.14.5.2: "If the list is empty, the Client should not
+		// acknowledge sequence numbers."
 		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{7: {}},
+			availSeqs:   map[uint32][]uint32{7: {}},
 			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3)},
 		}
-		if got := c.filterAcks_NeedsSubMuxLock(); len(got) != 0 {
-			t.Fatalf("server explicitly retains nothing, ack must be dropped, got %+v", got)
-		}
+		require.Empty(t, c.filterAcks_NeedsSubMuxLock())
 	})
 
-	t.Run("passes through before any response was seen", func(t *testing.T) {
-		// No entry for the subscription means we never saw a PublishResponse for it,
-		// so we cannot conclude anything about what the server retains.
+	t.Run("drops acks of a subscription with no report", func(t *testing.T) {
+		// An acknowledgement is queued only in the same step that records
+		// the report of the response that carried its notification, so a
+		// missing report means the subscription was forgotten and the
+		// acknowledgements name a retransmission queue that is gone, e.g.
+		// after the client recreated the subscription on a reconnect.
 		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{},
-			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(9, 1)},
+			availSeqs:   map[uint32][]uint32{},
+			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3)},
 		}
-		if got := c.filterAcks_NeedsSubMuxLock(); len(got) != 1 {
-			t.Fatalf("must not drop before any response was seen, got %+v", got)
-		}
+		require.Empty(t, c.filterAcks_NeedsSubMuxLock())
 	})
 }
 
-func TestAckRejectedLatch(t *testing.T) {
-	// The latch exists because filtering on AvailableSequenceNumbers alone is not
-	// enough: a server may advertise a sequence number in the very response that
-	// carries it and drop it before the acknowledgement arrives.
-	t.Run("latches on BadSequenceNumberUnknown", func(t *testing.T) {
-		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{},
-			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3)},
-		}
-		c.handleAcks_NeedsSubMuxLock([]ua.StatusCode{ua.StatusBadSequenceNumberUnknown})
-		if !c.ackRejected {
-			t.Fatal("latch must be set after the server rejected an acknowledgement")
-		}
-	})
-
-	t.Run("suspends all acks while latched", func(t *testing.T) {
-		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{},
-			ackRejected: true,
-			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3), testAck(8, 1)},
-		}
-		if got := c.filterAcks_NeedsSubMuxLock(); len(got) != 0 {
-			t.Fatalf("no acknowledgement may be sent while latched, got %+v", got)
-		}
-	})
-
-	t.Run("self-corrects on the next accepted ack", func(t *testing.T) {
-		c := &Client{
-			availSeqs:   map[uint32]map[uint32]struct{}{},
-			ackRejected: true,
-			pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3)},
-		}
-		c.handleAcks_NeedsSubMuxLock([]ua.StatusCode{ua.StatusOK})
-		if c.ackRejected {
-			t.Fatal("latch must clear once the server accepts an acknowledgement again")
-		}
-	})
-}
-
-func TestForgetSubscriptionClearsAvailSeqs(t *testing.T) {
+// TestHandleAcksDropsRejectedAck guards the property the filtering rests on:
+// one Bad_SequenceNumberUnknown answers one acknowledgement (Part 4,
+// 5.14.5.2 pairs the results with the acknowledgements one to one) and drops
+// it, so a stale acknowledgement costs itself and nothing else.
+func TestHandleAcksDropsRejectedAck(t *testing.T) {
 	c := &Client{
-		subs:      map[uint32]*Subscription{7: {SubscriptionID: 7}},
-		availSeqs: map[uint32]map[uint32]struct{}{7: {3: {}}},
-		wakech:    make(chan struct{}, 1),
+		pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3), testAck(7, 4)},
+	}
+	c.handleAcks_NeedsSubMuxLock([]ua.StatusCode{
+		ua.StatusBadSequenceNumberUnknown,
+		ua.StatusOK,
+	})
+	require.Empty(t, c.pendingAcks)
+}
+
+// TestForgetSubscriptionRetiresAcks guards the recreate path of the
+// KEPServerEX loop: the replacement subscription can get the old numeric id
+// back, so the acknowledgements still queued for the old subscription must
+// not be sent to it.
+func TestForgetSubscriptionRetiresAcks(t *testing.T) {
+	c := &Client{
+		subs:        map[uint32]*Subscription{7: {SubscriptionID: 7}},
+		availSeqs:   map[uint32][]uint32{7: {3}},
+		pendingAcks: []*ua.SubscriptionAcknowledgement{testAck(7, 3)},
+		wakech:      make(chan struct{}, 1),
 	}
 	c.forgetSubscription_NeedsSubMuxLock(context.Background(), 7)
-	if _, ok := c.availSeqs[7]; ok {
-		t.Fatal("availSeqs entry must be dropped with the subscription, otherwise the map grows without bound")
-	}
+	require.NotContains(t, c.availSeqs, 7)
+	require.Empty(t, c.filterAcks_NeedsSubMuxLock())
+}
+
+// TestRecordTransferredSeqs guards the record the reconnect writes on the
+// transfer's answer: the reports collected before the reconnect are stale,
+// and Part 4, 5.14.7.2 has the TransferSubscriptions result name what the
+// retransmission queue still holds, so the acknowledgements queued before
+// the reconnect are filtered against that.
+func TestRecordTransferredSeqs(t *testing.T) {
+	c, err := NewClient("opc.tcp://example.com:4840")
+	require.NoError(t, err)
+	stub := &stubClient{send: recreateResponder(4711, ua.StatusOK)}
+	newTestSubscription(t, c, stub, 42)
+
+	c.recordTransferredSeqs(map[uint32][]uint32{42: {2}, 8: {1}})
+	require.Equal(t, []uint32{2}, c.availSeqs[42])
+	// The subscription the client does not have gets no entry.
+	require.NotContains(t, c.availSeqs, 8)
 }

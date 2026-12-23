@@ -374,9 +374,9 @@ func (c *Client) ForgetSubscription(ctx context.Context, id uint32) {
 
 func (c *Client) forgetSubscription_NeedsSubMuxLock(ctx context.Context, id uint32) {
 	delete(c.subs, id)
-	// The subscription is gone, so is any knowledge about what the server still
-	// retains for it. Dropping the entry also keeps the map from growing without
-	// bound on long running clients that recreate subscriptions on every reconnect.
+	// The entry dies with the subscription: from here the filter drops the
+	// subscription's still-queued acknowledgements, which name a retransmission
+	// queue the server no longer has.
 	delete(c.availSeqs, id)
 	c.updatePublishTimeout_NeedsSubMuxLock()
 	stats.Subscription().Add("Count", -1)
@@ -750,10 +750,11 @@ func (c *Client) publish(ctx context.Context) error {
 
 	default:
 		c.subMux.Lock()
-		// Record what the server says it still retains before handling the acks.
-		// It describes the server's *current* retransmission queue and is unrelated
-		// to the results of the acks we just sent.
-		c.recordAvailSeqs_NeedsSubMuxLock(res)
+		// The list is prepared after the server processed the acknowledgements
+		// this response answers (Part 4, 5.14.5.2), so record it before
+		// handleAcks reads those acknowledgements' results: it describes the
+		// retransmission queue as it is now.
+		c.recordAvailSeqs_NeedsSubMuxLock(res.SubscriptionID, res.AvailableSequenceNumbers)
 
 		// handle pending acks for all subscriptions
 		c.handleAcks_NeedsSubMuxLock(res.Results)
@@ -802,22 +803,12 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 		switch err {
 		case ua.StatusOK:
 			// message ack'ed
-			// A server that accepts an acknowledgement is behaving normally again,
-			// so release the latch (see Client.ackRejected).
-			c.ackRejected = false
 		case ua.StatusBadSubscriptionIDInvalid:
 			// old subscription id -> skip
 			dlog.Printf("error: subscription id invalid. skipping: %s", err)
 		case ua.StatusBadSequenceNumberUnknown:
 			// server does not have the message in its retransmission queue anymore
 			dlog.Printf("error: notif %d/%d not on server anymore: %s", ack.SubscriptionID, ack.SequenceNumber, err)
-			// Latch: stop acknowledging anything on this client until the server
-			// accepts an acknowledgement again. See Client.ackRejected for why this
-			// has to be per client rather than per subscription.
-			if !c.ackRejected {
-				dlog.Printf("server rejected an acknowledgement, suspending acks on this client")
-			}
-			c.ackRejected = true
 		default:
 			// otherwise, we try to ack again
 			notAcked = append(notAcked, ack)
@@ -828,52 +819,57 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 	dlog.Printf("notAcked=%v", notAcked)
 }
 
-// recordAvailSeqs_NeedsSubMuxLock stores the sequence numbers the server reported
-// as still available in its retransmission queue for this subscription.
-//
-// The set is replaced, not merged: AvailableSequenceNumbers describes the server's
-// current queue, so anything missing from a newer response is gone for good.
-func (c *Client) recordAvailSeqs_NeedsSubMuxLock(res *ua.PublishResponse) {
-	if res == nil {
+// recordAvailSeqs_NeedsSubMuxLock stores seqs as the sequence numbers the
+// server most recently reported as available for retransmission for the
+// subscription, replacing any earlier report: the list describes the
+// retransmission queue as it is now, not cumulatively (Part 4, 5.14.5.2).
+// Subscriptions the client does not have are not recorded, so the map holds
+// no entry for a subscription that was never registered or was forgotten.
+func (c *Client) recordAvailSeqs_NeedsSubMuxLock(subID uint32, seqs []uint32) {
+	if _, ok := c.subs[subID]; !ok {
 		return
 	}
-	set := make(map[uint32]struct{}, len(res.AvailableSequenceNumbers))
-	for _, s := range res.AvailableSequenceNumbers {
-		set[s] = struct{}{}
-	}
-	c.availSeqs[res.SubscriptionID] = set
+	c.availSeqs[subID] = seqs
 }
 
-// filterAcks_NeedsSubMuxLock drops pending acknowledgements the server can no
-// longer accept, so that we do not provoke BadSequenceNumberUnknown.
+// recordTransferredSeqs stores the retransmission queue each transferred
+// subscription still has, as the TransferSubscriptions results reported it
+// (Part 4, 5.14.7.2). Called on the transfer's answer, it replaces the reports
+// recorded from Publish responses before the reconnect, which may no longer
+// hold: the queue can have changed while the connection was down.
+func (c *Client) recordTransferredSeqs(availableSeqs map[uint32][]uint32) {
+	c.subMux.Lock()
+	defer c.subMux.Unlock()
+	for id, seqs := range availableSeqs {
+		c.recordAvailSeqs_NeedsSubMuxLock(id, seqs)
+	}
+}
+
+// filterAcks_NeedsSubMuxLock drops the pending acknowledgements the server can
+// no longer accept, so that we do not provoke BadSequenceNumberUnknown.
 //
-// Two gates, deliberately different in strength:
+// An acknowledgement is sent only while the latest report for its subscription
+// was non-empty. Part 4, 5.14.5.2: an empty availableSequenceNumbers means the
+// server keeps no retransmission queue and the client should not acknowledge;
+// Part 4, 5.14.1.1: while the list is non-empty the client is required to
+// acknowledge the notifications it receives. A report is missing only for a
+// subscription the client forgot — an acknowledgement is queued only in the
+// same step that records the report of the response that carried its
+// notification — so the missing entry retires the acknowledgements of a
+// subscription whose retransmission queue is gone, e.g. one the client
+// recreated on a reconnect.
 //
-//  1. If the server already rejected an acknowledgement (ackRejected), send none
-//     at all. This is independent of the AvailableSequenceNumbers filter below,
-//     because some servers advertise a sequence number and drop it before the
-//     acknowledgement arrives — the advertisement alone cannot be trusted.
-//
-//  2. Otherwise only drop acknowledgements when the server has *explicitly* said
-//     it retains nothing for that subscription (an entry exists and is empty).
-//     Not dropping on "the number is simply not listed" is intentional: a server
-//     may list a sequence number only in a later response, and dropping on that
-//     basis would leave it unacknowledged forever and let its retransmission
-//     queue grow.
+// A sequence number missing from a non-empty report is not proof the server
+// dropped it: the spec calls the list diagnostic, and withholding the
+// acknowledgement would leave the notification in the server's queue. Such an
+// acknowledgement is sent, and the server's Bad_SequenceNumberUnknown answer
+// drops that one acknowledgement and costs nothing else.
 func (c *Client) filterAcks_NeedsSubMuxLock() []*ua.SubscriptionAcknowledgement {
 	dlog := debug.NewPrefixLogger("publish: ")
 
-	if c.ackRejected {
-		if len(c.pendingAcks) > 0 {
-			dlog.Printf("acks suspended, dropping %d pending acknowledgement(s)", len(c.pendingAcks))
-		}
-		return nil
-	}
-
 	kept := make([]*ua.SubscriptionAcknowledgement, 0, len(c.pendingAcks))
 	for _, ack := range c.pendingAcks {
-		set, seen := c.availSeqs[ack.SubscriptionID]
-		if seen && len(set) == 0 {
+		if len(c.availSeqs[ack.SubscriptionID]) == 0 {
 			dlog.Printf("server retains nothing for sub %d, skipping ack of notif %d",
 				ack.SubscriptionID, ack.SequenceNumber)
 			continue
@@ -947,10 +943,10 @@ func (sub *Subscription) advanceSeq_NeedsSubMuxLock(seq uint32) {
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, ua.StatusCode, error) {
 	dlog := debug.NewPrefixLogger("publish: ")
 
-	// Write lock: the filtered result is stored back into c.pendingAcks.
-	// It has to be stored back rather than only filtering the outgoing copy,
-	// because handleAcks_NeedsSubMuxLock pairs results with pending acks by index
-	// and clears the whole queue when the two lengths disagree.
+	// Write lock: the filtered result is stored back into c.pendingAcks. It
+	// has to be stored back rather than only filtering the outgoing copy,
+	// because handleAcks_NeedsSubMuxLock pairs results with pending acks by
+	// index and clears the whole queue when the two lengths disagree.
 	c.subMux.Lock()
 	c.pendingAcks = c.filterAcks_NeedsSubMuxLock()
 	req := &ua.PublishRequest{
