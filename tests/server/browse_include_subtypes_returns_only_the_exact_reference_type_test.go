@@ -46,9 +46,8 @@
 // are; and with referenceTypeId=HasSubtype and includeSubtypes=false
 // they are again, because the reference is of exactly that type. Every
 // browse must be answered. It deliberately asserts nothing about
-// MapNamespace namespaces, whose Browse (server/namespace_map.go:76)
-// ignores the filter entirely - a separate gap - and nothing about the
-// browse direction. Both halves of the round trip are gopcua, so the
+// MapNamespace namespaces and nothing about the browse direction.
+// Both halves of the round trip are gopcua, so the
 // row scores the filter's outcome and not bytes.
 //
 // Reference stack read: open62541's referenceTypeIndices
