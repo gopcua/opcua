@@ -43,9 +43,10 @@
 //
 // The row declines, and does not score, when the environment takes the
 // behaviour out of reach: when the default resolver resolves the row's
-// host, or when looking the host up fails with anything but a
-// no-such-host answer. A failed listen is a decline, as in every row
-// here.
+// host. Any lookup error is enough, since it leaves the default
+// resolver without an address; some resolvers answer an unknown
+// single-label name with a server failure instead of no such host. A
+// failed listen is a decline, as in every row here.
 //
 // The arms, in words: a HEL seen at the peer at any point before the
 // verdict is the fixed arm, whatever Dial returned; before scoring any
@@ -63,7 +64,6 @@ package transport
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -93,10 +93,6 @@ func TestDialDialsTheAddressThePreResolverReturned(t *testing.T) {
 	_, err := resolver.LookupIPAddr(context.Background(), preResolvedHost)
 	if err == nil {
 		t.Fatalf("could not set the test up: the default resolver resolves %q, so a HEL at the peer would not be evidence about the pre-resolver", preResolvedHost)
-	}
-	var dnsErr *net.DNSError
-	if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
-		t.Fatalf("could not set the test up: looking %q up failed with %v, not a no-such-host answer", preResolvedHost, err)
 	}
 
 	peer, teardown, why := startSilentPeer("127.0.0.1")
