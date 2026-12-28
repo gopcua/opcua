@@ -12,12 +12,13 @@
 // about the notifications that follow, and the list stays non-empty for as
 // long as the server keeps anything back.
 //
-// gopcua passes it: on main the client drops the rejected acknowledgement
-// and keeps sending the later ones. The row scores
-// https://github.com/gopcua/opcua/pull/899, which latches on one
-// Bad_SequenceNumberUnknown and sends no acknowledgement at all while the
-// latch stands, so no Good result ever comes back to clear the latch, and
-// the client never acknowledges again.
+// gopcua passes it: the client drops the rejected acknowledgement and keeps
+// sending the later ones. The row was written to score
+// https://github.com/gopcua/opcua/pull/899's latch, which sent no
+// acknowledgement at all after one rejection, so no Good result ever came
+// back to clear it and the client never acknowledged again; the latch went
+// out of the pull request before it merged, and the row stays to hold the
+// resume behaviour against its return.
 //
 // Its closest neighbour is
 // no_acknowledgements_when_nothing_is_available_test.go, the only other row

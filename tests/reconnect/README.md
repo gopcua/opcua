@@ -82,12 +82,17 @@ it went out in the change that rebased this suite onto that main.
 |---|---|
 | `close_waits_for_the_reconnect_monitor_test.go` | `Client.Close` cancelled the reconnect monitor and the publish loop and returned at once, so a monitor caught mid-step ran on after Close had returned and could still call into the application |
 
-One row carries a constant today.
-`no_acknowledgements_when_nothing_is_available_test.go` is the one 907
-did not fix. The close row was the one row here with no OPC UA clause
-behind it: Part 4 says nothing about when a library's own Close may
-return, so the row holds gopcua to its own documentation of Close
-instead, which #920 rewrote to name the wait.
+The close row was the one row here with no OPC UA clause behind it:
+Part 4 says nothing about when a library's own Close may return, so the
+row held gopcua to its own documentation of Close instead, which #920
+rewrote to name the wait.
+
+No row carries a constant today.
+
+`no_acknowledgements_when_nothing_is_available_test.go` carried the other
+one until https://github.com/gopcua/opcua/pull/899, which has the client
+read the server's availableSequenceNumbers and send no acknowledgement
+while the latest list reported for the subscription is empty.
 
 `data_resumes_after_late_bad_no_subscription_test.go`, written after 907,
 passes and carries no constant: https://github.com/gopcua/opcua/pull/957
@@ -95,12 +100,14 @@ closed it by making the publish loop pause itself after a failed Publish
 only when no pause or resume happened while that Publish was in flight
 (issue #895).
 
+`acknowledgements_resume_after_one_is_rejected_test.go` passes and carries
+no constant: it was written to score #899's latch, which suspended every
+acknowledgement after one rejection, and the latch went out of that pull
+request before it merged. The row holds the behaviour against its return.
+
 ## Rows that score a pull request
 
 A row can score a change that exists only as a pull request. It carries no
 `knownBug` constant, because the behaviour is on main and it is the pull
-request that breaks it, so it is listed here and not in the table above.
-
-| row | what it scores |
-|---|---|
-| `acknowledgements_resume_after_one_is_rejected_test.go` | https://github.com/gopcua/opcua/pull/899, which latches on one Bad_SequenceNumberUnknown and never acknowledges again |
+request that breaks it, so it is listed here and not in the table above. No
+row scores one today.
