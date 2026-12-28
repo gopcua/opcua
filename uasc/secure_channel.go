@@ -823,7 +823,7 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 				))
 			}
 			if s.cfg.SecurityPolicyURI != ua.SecurityPolicyURINone &&
-				!sameCertificate(m.AsymmetricSecurityHeader.SenderCertificate, s.cfg.RemoteCertificate) {
+				!SameCertificate(m.AsymmetricSecurityHeader.SenderCertificate, s.cfg.RemoteCertificate) {
 				return nil, s.refuseOPNResponse(errors.Errorf(
 					"sechan: Bad_SecurityChecksFailed: OpenSecureChannel response not signed with the certificate the request was encrypted for: %w",
 					ua.StatusBadSecurityChecksFailed,
@@ -906,12 +906,12 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	return m, nil
 }
 
-// sameCertificate reports whether two certificate fields carry the same leaf
+// SameCertificate reports whether two certificate fields carry the same leaf
 // certificate, the one that signs (uapolicy.ParseCertificate). A field may
 // carry a chain, leaf first, so a peer that sends its chain where the
 // endpoint listed only the leaf — or the reverse — still connects, while a
 // chain led by another certificate does not.
-func sameCertificate(a, b []byte) bool {
+func SameCertificate(a, b []byte) bool {
 	ac, err := uapolicy.ParseCertificate(a)
 	if err != nil {
 		return false

@@ -925,6 +925,33 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 			return errors.Errorf("error verifying session signature: %w", err)
 		}
 
+		// OPC 10000-4 §5.5.1 item 2 and §5.7.2.2 Table 15: the ServerCertificate
+		// a CreateSession response carries shall be the same as the certificate
+		// that created the SecureChannel, wherever a UserTokenPolicy requires
+		// encryption — a deliberate hardening, not the spec's demand on every
+		// channel. A server that answers with another certificate never proved
+		// possession of the one the channel is bound to, and no password may
+		// be encrypted to its key (OPC 10000-4 §7.40.2.1), so refuse before
+		// the session is stored or used. Where no policy does, Table 15 lifts
+		// the requirement: "If the securityPolicyUri is None and none of the
+		// UserTokenPolicies requires encryption, the Client shall ignore the
+		// ApplicationInstanceCertificate." On a None channel whose selected
+		// token policy requires no encryption the certificate is therefore
+		// ignored: the signature check is inert on None, honest servers
+		// answer empty there — open62541 sends no certificate on such a
+		// channel — and refusing would add no security, for attackers add
+		// certificates, they do not remove them. Compare the leaf that
+		// signs, not the bytes of the field: a server may send its chain
+		// here where it sent its leaf on the channel, or the reverse.
+		if remoteCert := c.cfg.sechan.RemoteCertificate; len(remoteCert) > 0 &&
+			!table15IgnoresCertificate(c.cfg.sechan.SecurityPolicyURI, c.cfg.session.AuthPolicyURI) &&
+			!uasc.SameCertificate(res.ServerCertificate, remoteCert) {
+			return errors.Errorf(
+				"CreateSession response's ServerCertificate is not the certificate that secured the channel: %w",
+				ua.StatusBadSecurityChecksFailed,
+			)
+		}
+
 		// Ensure we have a valid identity token that the server will accept before trying to activate a session
 		if c.cfg.session.UserIdentityToken == nil {
 			opt := AuthAnonymous()
@@ -970,6 +997,22 @@ func anonymousPolicyID(endpoints []*ua.EndpointDescription) string {
 	}
 
 	return defaultAnonymousPolicyID
+}
+
+// table15IgnoresCertificate reports whether OPC 10000-4 §5.7.2.2 Table 15
+// tells the client to ignore the CreateSession response's
+// ApplicationInstanceCertificate: the channel's securityPolicyUri is None
+// and the UserTokenPolicy the client selected requires no encryption —
+// "If the securityPolicyUri is None and none of the UserTokenPolicies
+// requires encryption, the Client shall ignore the
+// ApplicationInstanceCertificate." authPolicyURI is the selected token
+// policy's SecurityPolicyURI as the client carries it (SessionConfig's
+// AuthPolicyURI): None, or empty — the channel's own policy, which here is
+// None (OPC 10000-4 §7.41: "The security policy for the SecureChannel is
+// used if this value is null or empty").
+func table15IgnoresCertificate(sechanPolicyURI, authPolicyURI string) bool {
+	return sechanPolicyURI == ua.SecurityPolicyURINone &&
+		(authPolicyURI == "" || authPolicyURI == ua.SecurityPolicyURINone)
 }
 
 // ActivateSession activates the session and associates it with the client. If
