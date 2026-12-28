@@ -30,6 +30,19 @@
       "enabled": false
     },
     {
+      "description": "The Go and Python versions the workflows install are set by hand like the go directive: the jobs track the two supported Go releases with the patch floating, and the Python is only there to run the integration-test client. The repository-wide rangeStrategy bump turns these x-ranges into exact pins, which drifts the arch and armv7 jobs from the floating matrix",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["uses-with"],
+      "matchDepNames": ["go", "python"],
+      "enabled": false
+    },
+    {
+      "description": "A digest pin carries no release timestamp, so with the default timestamp-required the stability-days check stays pending forever; the age of the release a digest pins is gated with its version update",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["pinDigest"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
       "groupName": "github-actions",
