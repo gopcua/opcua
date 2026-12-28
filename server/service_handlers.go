@@ -119,15 +119,15 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 		err = ua.StatusBadSecurityModeInsufficient
 	default:
 		h, ok := s.handlers[typeID]
-		if ok {
-			resp, err = s.callHandler(h, sc, req, reqID)
-		} else {
+		if !ok {
 			if typeID == 0 {
 				if s.cfg.logger != nil {
 					s.cfg.logger.Warn("unknown service %T. Did you call register?", req)
 				}
 			}
 			err = ua.StatusBadServiceUnsupported
+		} else if err = s.sessionGate(typeID, req); err == nil {
+			resp, err = s.callHandler(h, sc, req, reqID)
 		}
 	}
 
@@ -222,6 +222,52 @@ func isDiscoveryService(typeID uint16) bool {
 		return true
 	}
 	return false
+}
+
+// sessionGate faults a request that names no usable session, before its
+// handler runs. A token the server never issued answers
+// Bad_SessionIdInvalid. A session that was never activated answers
+// Bad_SessionNotActivated and is closed (OPC 10000-4 §5.7.3.1: a Service
+// request before ActivateSession shall cause the Server to close the
+// Session), so the token names no session on any request after that.
+func (s *Server) sessionGate(typeID uint16, req ua.Request) error {
+	if !isSessionGated(typeID) {
+		return nil
+	}
+
+	hdr := req.Header()
+	if hdr == nil {
+		return ua.StatusBadSessionIDInvalid
+	}
+
+	sess := s.sb.Session(hdr.AuthenticationToken)
+	if sess == nil {
+		return ua.StatusBadSessionIDInvalid
+	}
+	if !sess.activated {
+		_ = s.sb.Close(hdr.AuthenticationToken)
+		return ua.StatusBadSessionNotActivated
+	}
+	return nil
+}
+
+// isSessionGated reports whether the service runs only on a session that
+// ActivateSession activated. The discovery services ignore the request's
+// AuthenticationToken, and CreateSession, ActivateSession and CloseSession
+// run without an activated session.
+func isSessionGated(typeID uint16) bool {
+	switch typeID {
+	case id.FindServersRequest_Encoding_DefaultBinary,
+		id.FindServersOnNetworkRequest_Encoding_DefaultBinary,
+		id.GetEndpointsRequest_Encoding_DefaultBinary,
+		id.RegisterServerRequest_Encoding_DefaultBinary,
+		id.RegisterServer2Request_Encoding_DefaultBinary,
+		id.CreateSessionRequest_Encoding_DefaultBinary,
+		id.ActivateSessionRequest_Encoding_DefaultBinary,
+		id.CloseSessionRequest_Encoding_DefaultBinary:
+		return false
+	}
+	return true
 }
 
 func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {

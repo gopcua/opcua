@@ -18,6 +18,13 @@ type session struct {
 	serverNonce       []byte
 	remoteCertificate []byte
 
+	// activated is set by a successful ActivateSession; until then
+	// sessionGate (service_handlers.go) refuses the services that need a
+	// session.
+	// Safe today because every request is dispatched on the single
+	// monitorConnections goroutine; parallel dispatch would race on it.
+	activated bool
+
 	PublishRequests chan PubReq
 }
 
@@ -76,6 +83,7 @@ func (sb *sessionBroker) Close(authToken *ua.NodeID) error {
 		if sb.logger != nil {
 			sb.logger.Warn("sessionBroker.Close: error looking up session %v", authToken)
 		}
+		return ua.StatusBadSessionIDInvalid
 	}
 	delete(sb.s, authToken.String())
 

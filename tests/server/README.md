@@ -160,7 +160,9 @@ check; resolved ones are closed with their citation.
 ## The knownBug ledger, 2026-12-23
 
 No row in this package carries a constant now; the table says which
-change closed each one.
+change closed each one. The session gate of GHSA-f4c2-pgq2-g885 and the
+CloseSession fix of GHSA-6gv5-xchf-r6q3 each carried constants until
+their fixes merged.
 
 The three CloseSession rows extend what this package scores past the
 notification path and the namespace locking it was written around, into
@@ -197,6 +199,13 @@ it.
 | `closesession_with_delete_subscriptions_true_deletes_the_subscriptions_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix made CloseSession honour the deleteSubscriptions flag (server/session_service.go), which had left every subscription of a closed session registered with its run loop and the dead session's memory. The server package's unit test holds the reclamation half, run loops and heap included. Since the 2026-12-23 review pass it also scores the OPC 10000-4 §5.7.4.1 half: the Bad_SessionClosed Publish response the close owes a Publish queued on the closing session, which the fix's deletes would otherwise leave unanswered (the answer is the drain in server/session_service.go's CloseSession path). |
 | `closesession_keeps_the_subscriptions_until_their_own_lifetime_expires_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix: the flag-false case keeps subscriptions past their close (OPC 10000-4 §5.7.4.2 Table 19), so the row's expiry half asked when the kept subscription expires, and the fix's run-loop change (advancing the lifetime counter every publishing cycle, server/subscription_service.go) is what makes the revised counts Table 82 asks for actually function. Measured 2026-12-23 against the fix: the row's expiry leg expires in about 3 seconds. |
 | `create_subscription_revises_the_requested_counts_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix made CreateSubscription revise the requested counts (server/subscription_service.go): zeros become the server's minimum keep-alive and lifetime, oversized values are capped, and the revised lifetime is at least three times the revised keep-alive. Measured 2026-12-23 against the fix: a lifetime of MaxUint32 with keep-alive 0 is revised to 15000/100, and a legal 60/10 pair is honoured verbatim. |
+
+| `read_with_an_unknown_token_answers_bad_session_id_invalid_test.go` | no constant; it carried one until the session gate of GHSA-f4c2-pgq2-g885: the dispatcher now answers a Read whose AuthenticationToken the server never issued with Bad_SessionIdInvalid (OPC 10000-4 Table 178). |
+| `read_on_a_never_activated_session_answers_bad_session_not_activated_test.go` | no constant; it carried one until the session gate of GHSA-f4c2-pgq2-g885: a Read naming a never-activated session answers Bad_SessionNotActivated (OPC 10000-4 §5.7.2.1) and closes the session (§5.7.3.1). The closure arm is keyed on the first answer, so a fault without closure hard-fails rather than hiding in the known-bug log. |
+| `browse_write_and_browse_next_are_gated_like_read_test.go` | no constant; it carried one until the session gate of GHSA-f4c2-pgq2-g885: Browse, Write and BrowseNext answer the same two faults Read does, checked once in the dispatcher, before any handler runs. The row mints a never-activated session per arm so the gate's closure does not make the later arms see an unknown token instead. |
+| `close_session_closes_a_never_activated_session_and_faults_an_unknown_token_test.go` | no constant; it carried one until the session gate of GHSA-f4c2-pgq2-g885: CloseSession still closes a never-activated session on its own channel (OPC 10000-4 §5.7.4.1), but an unknown token now answers Bad_SessionIdInvalid instead of Good. |
+| `create_session_and_activate_session_stay_reachable_without_a_session_test.go` | no constant; this is the gate's exemption control: CreateSession, ActivateSession and Read through a properly activated session work unchanged. |
+| `discovery_ignores_the_authentication_token_test.go` | no constant; this is the discovery half of the gate's exemption: GetEndpoints and FindServers answer Good with a null token and with the unknown token, per OPC 10000-4 §5.5.2.2 Table 3 and §5.5.4.2 Table 5. |
 
 The constant in `read_while_writing_is_race_free_test.go` was closed by
 a change to `Attribute`'s locking. The two write-half rows are the guard

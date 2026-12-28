@@ -52,6 +52,12 @@ import (
 // assumption for either.
 const respond = 5 * time.Second
 
+// sessionTimeoutMs is the session lifetime the harness's raw
+// CreateSession asks for, in milliseconds: the server's own default
+// (server/session_service.go sessionTimeoutDefault), because a row's
+// session has to outlive the row and no longer.
+const sessionTimeoutMs = 60000
+
 const (
 	// tag is the key in the map namespace every row operates on.
 	tag = "Tag1"
@@ -497,4 +503,136 @@ func excerpt(out string) string {
 		return out
 	}
 	return out[:half] + "..." + out[len(out)-half:]
+}
+
+// unknownToken is an AuthenticationToken the server never issued: the
+// numeric NodeId i=3735928559 (0xdeadbeef), the token the advisory's
+// reporters sent. Whichever way the server mints its session tokens,
+// no session will ever resolve it.
+var unknownToken = ua.NewNumericNodeID(0, 0xdeadbeef)
+
+// dialSessionless brings up a client that has opened the endpoint's
+// secure channel and created no session: the shape every session gate is
+// about, a client that holds a channel and nothing else. It returns the
+// client, a teardown for it, and "" - or, when a stage failed, the
+// reason the run never reached the point a row is about.
+func dialSessionless(endpoint string) (*opcua.Client, func(), string) {
+	c, err := opcua.NewClient(endpoint,
+		opcua.SecurityMode(ua.MessageSecurityModeNone),
+		opcua.AutoReconnect(false),
+	)
+	if err != nil {
+		return nil, func() {}, fmt.Sprintf("new client: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	if err := c.Dial(ctx); err != nil {
+		_ = c.Close(context.Background())
+		return nil, func() {}, fmt.Sprintf("dial %s: %v", endpoint, err)
+	}
+	return c, func() { _ = c.Close(context.Background()) }, ""
+}
+
+// serviceAnswer sends req as one service request whose RequestHeader
+// AuthenticationToken is token, over c's secure channel, and returns the
+// ServiceResult of the answer and the answer's body - or 0, nil, and the
+// reason no answer the client could see arrived within respond. The
+// token is the half of a request no client method lets the caller pick:
+// Client.Send injects the token of the session the client holds
+// (client.go:1107). A ServiceFault reaches the client as both the
+// handler's response and SendRequest's error (uasc/secure_channel.go
+// handleResponse), so the answer's ServiceResult is read here whichever
+// side of Good it landed on, and the reason string carries the error an
+// unanswered request died with.
+func serviceAnswer(c *opcua.Client, req ua.Request, token *ua.NodeID) (ua.StatusCode, ua.Response, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	var answered bool
+	var status ua.StatusCode
+	var body ua.Response
+	err := c.SecureChannel().SendRequest(ctx, req, token, func(r ua.Response) error {
+		answered = true
+		body = r
+		if hdr := r.Header(); hdr != nil {
+			status = hdr.ServiceResult
+		}
+		return nil
+	})
+	switch {
+	case answered:
+		return status, body, ""
+	case err != nil:
+		return 0, nil, fmt.Sprintf("no answer arrived within %v: %v", respond, err)
+	default:
+		return 0, nil, fmt.Sprintf("no answer arrived within %v and no error named the reason", respond)
+	}
+}
+
+// tagReadRequest returns a Read of the fixture's tag value: the request
+// every row that scores a session gate through the Attribute service
+// drives first, because the tag is the one node the fixture seeds.
+func tagReadRequest(ns uint16) *ua.ReadRequest {
+	return &ua.ReadRequest{
+		NodesToRead: []*ua.ReadValueID{{
+			NodeID:      ua.NewStringNodeID(ns, tag),
+			AttributeID: ua.AttributeIDValue,
+		}},
+	}
+}
+
+// createSession sends a CreateSession whose AuthenticationToken is the
+// null one a client without a session sends, and returns the response
+// that minted the session - or nil and the reason the server did not
+// answer a sessionless create with Good. The request mirrors the one
+// the client itself sends (client.go:903): the ClientDescription a
+// CreateSessionRequest cannot travel without - the codec writes a nil
+// one as no bytes at all, where the server decodes the struct in full,
+// so a request without it closes the connection - and a nonce and
+// session name, none of which the fixture's SecurityPolicy None channel
+// signs (uasc/secure_channel_crypto.go NewSessionSignature is a no-op
+// under None); the endpoint's URL is the one field the handler reads out
+// of it (server/session_service.go).
+func createSession(c *opcua.Client, endpoint string) (*ua.CreateSessionResponse, string) {
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Sprintf("mint the client nonce: %v", err)
+	}
+	req := &ua.CreateSessionRequest{
+		ClientDescription: &ua.ApplicationDescription{
+			ApplicationType: ua.ApplicationTypeClient,
+		},
+		EndpointURL:             endpoint,
+		SessionName:             fmt.Sprintf("session-gate-row-%d", time.Now().UnixNano()),
+		ClientNonce:             nonce,
+		RequestedSessionTimeout: float64(sessionTimeoutMs),
+	}
+	status, body, why := serviceAnswer(c, req, nil)
+	if why != "" {
+		return nil, why
+	}
+	if status != ua.StatusOK {
+		return nil, fmt.Sprintf("the CreateSession was answered with %v, not Good", status)
+	}
+	resp, ok := body.(*ua.CreateSessionResponse)
+	if !ok {
+		return nil, fmt.Sprintf("the CreateSession was answered with %T, not a CreateSessionResponse", body)
+	}
+	return resp, ""
+}
+
+// neverActivatedToken returns an AuthenticationToken the server issued
+// for a session no ActivateSession has ever named: the create went
+// through the real service on c's channel and nothing else was sent. The
+// rows that demand Bad_SessionNotActivated need a session that exists
+// and was never activated, which is a fact about the server's own
+// broker, not one a row can assert into being.
+func neverActivatedToken(c *opcua.Client, endpoint string) (*ua.NodeID, string) {
+	resp, why := createSession(c, endpoint)
+	if why != "" {
+		return nil, why
+	}
+	if resp.AuthenticationToken == nil {
+		return nil, "the CreateSessionResponse carried no AuthenticationToken"
+	}
+	return resp.AuthenticationToken, ""
 }
