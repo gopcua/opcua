@@ -171,6 +171,16 @@ func (m *Variant) decode(b []byte, depth int) (int, error) {
 		return buf.Pos(), StatusBadEncodingLimitsExceeded
 	}
 
+	// The element count comes straight off the wire, so a tiny message can
+	// declare more elements than the bytes remaining and force a huge
+	// MakeSlice before any element byte is read. Each element occupies at
+	// least one byte, so a count larger than the bytes remaining can never
+	// be satisfied. Reject it here to keep the allocation bounded by the
+	// actual input size, as the generic array guard (decode.go) does.
+	if n > buf.Len() {
+		return buf.Pos(), errors.Errorf("variant array length %d exceeds remaining %d bytes", n, buf.Len())
+	}
+
 	// get the type for the slice
 	sliceType := reflect.SliceOf(typ)
 	if m.Type() == TypeIDByte {
