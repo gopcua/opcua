@@ -417,6 +417,75 @@ func browseRefs(c *opcua.Client, node, refType *ua.NodeID, includeSubtypes bool)
 	return resp.Results[0].References, ""
 }
 
+// storedSubscription returns the server's own record for the subscription
+// with the given id, or nil when the server no longer holds it. The rows
+// whose behaviour is a subscription outliving its Session read the
+// server's exported registry rather than the wire, because a subscription
+// kept past its Session's close leaves no wire-visible trace at all: the
+// Session's token is dead, so no client can ask for it, and the row's
+// instrument is the server's own state together with a wall clock.
+func storedSubscription(srv *server.Server, id uint32) *server.Subscription {
+	srv.SubscriptionService.Mu.Lock()
+	defer srv.SubscriptionService.Mu.Unlock()
+	return srv.SubscriptionService.Subs[id]
+}
+
+// registeredSubscription reports whether the server still holds the
+// subscription with the given id: the presence-or-absence read the two
+// close rows score.
+func registeredSubscription(srv *server.Server, id uint32) bool {
+	return storedSubscription(srv, id) != nil
+}
+
+// createSubscriptionOverTheWire sends req as a raw CreateSubscriptionRequest
+// through c and returns the server's answer and "" - or nil and the reason
+// no usable answer arrived. Raw rather than the client's own Subscribe:
+// Subscribe also starts the client's publish loop (client_sub.go,
+// resumeSubscriptions), which queues Publish requests on the session, and a
+// row that counts a subscription's publishing cycles without a Publish
+// request must not have any queued. The row, not the fixture, owns the
+// request's contents and the teardown of what the server created.
+func createSubscriptionOverTheWire(ctx context.Context, c *opcua.Client, req *ua.CreateSubscriptionRequest) (*ua.CreateSubscriptionResponse, string) {
+	var res *ua.CreateSubscriptionResponse
+	err := c.Send(ctx, req, func(v ua.Response) error {
+		r, ok := v.(*ua.CreateSubscriptionResponse)
+		if !ok {
+			return fmt.Errorf("expected *ua.CreateSubscriptionResponse, got %T", v)
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Sprintf("the CreateSubscription was not answered: %v", err)
+	}
+	if res.ResponseHeader.ServiceResult != ua.StatusOK {
+		return nil, fmt.Sprintf("the CreateSubscription was answered with %v, not Good",
+			res.ResponseHeader.ServiceResult)
+	}
+	return res, ""
+}
+
+// closeSessionOverTheWire sends a raw CloseSessionRequest carrying the
+// given deleteSubscriptions flag through c and returns "" or the reason no
+// answer arrived. Raw rather than the client's own Close: the library's
+// Close always sends deleteSubscriptions=true (client.go, closeSession),
+// and the rows that call this exist to tell the two flags of OPC 10000-4
+// §5.7.4.2 apart. The row then calls DetachSession, so the teardown's
+// client.Close sends no second CloseSession.
+func closeSessionOverTheWire(ctx context.Context, c *opcua.Client, deleteSubscriptions bool) string {
+	req := &ua.CloseSessionRequest{DeleteSubscriptions: deleteSubscriptions}
+	err := c.Send(ctx, req, func(v ua.Response) error {
+		if _, ok := v.(*ua.CloseSessionResponse); !ok {
+			return fmt.Errorf("expected *ua.CloseSessionResponse, got %T", v)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("the CloseSession was not answered: %v", err)
+	}
+	return ""
+}
+
 // excerpt trims a child's output to a size a failure line can carry,
 // keeping the head and the tail: a race report or a panic sits near the
 // head of a child's output and the child's own failure line prints last,

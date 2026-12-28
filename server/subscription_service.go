@@ -17,6 +17,23 @@ const (
 	minPublishingInterval = 1.0
 	// slowest publishing interval the server supports, in ms
 	maxPublishingInterval = float64(math.MaxInt64 / int64(time.Millisecond))
+
+	// smallest keep-alive count the server supports. A requested count of
+	// 0 is revised to it.
+	minKeepAliveCount = 1
+	// largest keep-alive count the server supports. A requested count
+	// above it is revised down to it.
+	maxKeepAliveCount = 100
+	// largest lifetime count the server supports. A requested count above
+	// it is revised down to it. The bound is in publishing intervals, not
+	// in wall-clock time: it caps the revised lifetime, the number of
+	// publishing-timer expiries a subscription whose session is closed
+	// without deleteSubscriptions survives, while the interval those ticks
+	// run at stays the client's choice - revisePublishingInterval only
+	// clamps it into [minPublishingInterval, maxPublishingInterval] - so
+	// the wall clock the survival is bounded by is that interval clamp,
+	// not this constant.
+	maxLifetimeCount = 15000
 )
 
 // revisePublishingInterval returns the publishing interval the server will
@@ -31,6 +48,33 @@ func revisePublishingInterval(requested float64) float64 {
 		return maxPublishingInterval
 	}
 	return requested
+}
+
+// reviseKeepAliveCount returns the keep-alive count the server will use. A
+// requested count of 0 is revised to the smallest count the server
+// supports and a requested count above the largest supported one is
+// revised down to it; see OPC 10000-4 §5.14.2.2 Table 82.
+func reviseKeepAliveCount(requested uint32) uint32 {
+	if requested == 0 {
+		return minKeepAliveCount
+	}
+	if requested > maxKeepAliveCount {
+		return maxKeepAliveCount
+	}
+	return requested
+}
+
+// reviseLifetimeCount returns the lifetime count the server will use
+// together with the revised keep-alive count keepAlive: at least three
+// times the keep-alive count, and no more than the largest count the
+// server supports; see OPC 10000-4 §5.14.2.2 Table 82. 3*keepAlive
+// cannot overflow, since keepAlive is at most maxKeepAliveCount.
+func reviseLifetimeCount(requested, keepAlive uint32) uint32 {
+	lifetime := max(requested, 3*keepAlive)
+	if lifetime > maxLifetimeCount {
+		return maxLifetimeCount
+	}
+	return lifetime
 }
 
 // SubscriptionService implements the Subscription Service Set.
@@ -80,6 +124,77 @@ func (s *SubscriptionService) deleteSubscription(id uint32, sub *Subscription) {
 	// ask the monitored item service to purge out any items that use this subscription
 	s.srv.MonitoredItemService.DeleteSub(id)
 
+}
+
+// deleteSessionSubscriptions removes every subscription the session owns,
+// through the same delete path the DeleteSubscriptions service takes. A
+// close with deleteSubscriptions=true demands this (OPC 10000-4 §5.7.4.2
+// Table 19); a close without it keeps the subscriptions, and they expire
+// on their own lifetime. Each delete runs in a goroutine of its own, the
+// DeleteSubscriptions handler's own pattern (`go s.DeleteSubscription(subid)`
+// below): DeleteSubscription can wait on the monitored item service's
+// lock, which a subscriber wedged in notify() holds, and CloseSession runs
+// on the one monitor goroutine every client's request passes through, so
+// a synchronous delete would block every client behind the close - the
+// same deadlock family as the published 28g2 one.
+func (s *SubscriptionService) deleteSessionSubscriptions(sess *session) {
+	if sess == nil {
+		return
+	}
+	s.Mu.Lock()
+	ids := make([]uint32, 0, len(s.Subs))
+	for id, sub := range s.Subs {
+		if sub.Session == sess {
+			ids = append(ids, id)
+		}
+	}
+	s.Mu.Unlock()
+	// DeleteSubscription takes s.Mu itself, so every goroutine waits for
+	// this function's lock to be released before it deletes - the same
+	// handoff the DeleteSubscriptions handler's lock performs.
+	for _, id := range ids {
+		go s.DeleteSubscription(id)
+	}
+}
+
+// answerOutstandingPublishes answers every Publish request still queued on
+// the session's PublishRequests channel with a Bad_SessionClosed Publish
+// response. OPC 10000-4 §5.7.4.1: a close "returns negative responses with
+// the StatusCode Bad_SessionClosed to all requests that are currently
+// outstanding", and the queued Publishes would otherwise wait forever - with
+// deleteSubscriptions=true the deletes stop the run loops that answer them,
+// and a session that has left the broker is never looked up again. The
+// drain is bounded and non-blocking: it answers what is queued now, and a
+// Publish racing the close from either side stays the Publish handler's or
+// the run loops' to answer. Each answer reuses the machinery the run loop
+// answers its PubReqs with - the Publish response shape sent on the channel
+// the request arrived on, with the request ID it carried.
+func (s *SubscriptionService) answerOutstandingPublishes(sess *session) {
+	if sess == nil {
+		return
+	}
+	for {
+		select {
+		case pubreq := <-sess.PublishRequests:
+			if pubreq.channel == nil {
+				continue // nothing to answer it on
+			}
+			response := &ua.PublishResponse{
+				ResponseHeader:           responseHeader(pubreq.Req.RequestHeader.RequestHandle, ua.StatusBadSessionClosed),
+				SubscriptionID:           0,
+				MoreNotifications:        false,
+				NotificationMessage:      &ua.NotificationMessage{NotificationData: []*ua.ExtensionObject{}},
+				AvailableSequenceNumbers: []uint32{}, // an empty array indicates that we don't support retransmission of messages
+				Results:                  []ua.StatusCode{},
+				DiagnosticInfos:          []*ua.DiagnosticInfo{},
+			}
+			if err := pubreq.channel.SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil && s.srv.cfg.logger != nil {
+				s.srv.cfg.logger.Warn("problem answering a queued Publish of a closed session: %v", err)
+			}
+		default:
+			return
+		}
+	}
 }
 
 // nextID returns the next free subscription id. Callers hold s.Mu.
@@ -142,8 +257,8 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	sub.Channel = sc
 	sub.ID = newsubid
 	sub.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
-	sub.RevisedLifetimeCount = req.RequestedLifetimeCount
-	sub.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
+	sub.RevisedMaxKeepAliveCount = reviseKeepAliveCount(req.RequestedMaxKeepAliveCount)
+	sub.RevisedLifetimeCount = reviseLifetimeCount(req.RequestedLifetimeCount, sub.RevisedMaxKeepAliveCount)
 
 	s.Subs[newsubid] = sub
 	sub.running = true
@@ -160,8 +275,8 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 		},
 		SubscriptionID:            uint32(newsubid),
 		RevisedPublishingInterval: sub.RevisedPublishingInterval,
-		RevisedLifetimeCount:      req.RequestedLifetimeCount,
-		RevisedMaxKeepAliveCount:  req.RequestedMaxKeepAliveCount,
+		RevisedLifetimeCount:      sub.RevisedLifetimeCount,
+		RevisedMaxKeepAliveCount:  sub.RevisedMaxKeepAliveCount,
 	}
 	return resp, nil
 }
@@ -405,8 +520,8 @@ func NewSubscription() *Subscription {
 
 func (s *Subscription) Update(req *ua.ModifySubscriptionRequest) {
 	s.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
-	s.RevisedLifetimeCount = req.RequestedLifetimeCount
-	s.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
+	s.RevisedMaxKeepAliveCount = reviseKeepAliveCount(req.RequestedMaxKeepAliveCount)
+	s.RevisedLifetimeCount = reviseLifetimeCount(req.RequestedLifetimeCount, s.RevisedMaxKeepAliveCount)
 }
 
 func (s *Subscription) Start() {
@@ -495,6 +610,7 @@ func (s *Subscription) run() {
 					// nothing to publish, increment the keepalive counter and send a keepalive if it
 					// has been enough intervals.
 					keepalive_counter++
+					keepaliveSent := false
 					if keepalive_counter > int(s.RevisedMaxKeepAliveCount) {
 						keepalive_counter = 0
 						select {
@@ -507,14 +623,25 @@ func (s *Subscription) run() {
 									s.srv.srv.cfg.logger.Warn("problem sending keepalive to subscription #%d: %v", s.ID, err)
 								}
 							}
+							keepaliveSent = true
 						default:
-							lifetime_counter++
-							if lifetime_counter > int(s.RevisedLifetimeCount) {
-								if s.srv.srv.cfg.logger != nil {
-									s.srv.srv.cfg.logger.Warn("Subscription #%d timed out.", s.ID)
-								}
-								return
+						}
+					}
+					switch {
+					case keepaliveSent:
+						// A Publish response went out, so per OPC 10000-4
+						// §5.14.1.1 the lifetime counter starts over.
+						lifetime_counter = 0
+					case len(s.Session.PublishRequests) == 0:
+						// No Publish request was queued this publishing cycle,
+						// so the lifetime counter advances (OPC 10000-4
+						// §5.14.1.1).
+						lifetime_counter++
+						if lifetime_counter > int(s.RevisedLifetimeCount) {
+							if s.srv.srv.cfg.logger != nil {
+								s.srv.srv.cfg.logger.Warn("Subscription #%d timed out.", s.ID)
 							}
+							return
 						}
 					}
 					continue // nothing to publish this interval

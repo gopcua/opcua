@@ -162,6 +162,15 @@ check; resolved ones are closed with their citation.
 No row in this package carries a constant now; the table says which
 change closed each one.
 
+The three CloseSession rows extend what this package scores past the
+notification path and the namespace locking it was written around, into
+what the Session and Subscription services owe each other when a session
+ends: their verdicts rest on the server's exported subscription registry
+and, for the two expiry rows, a wall clock, the instruments this
+package's rule allows when no wire-visible trace exists - a subscription
+kept past its session's close has a dead token, so no client can ask for
+it.
+
 | row | state |
 |---|---|
 | `browse_include_subtypes_false_excludes_proper_subtypes_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/950 made `suitableRefType` match only the exact type when `includeSubtypes=false`. |
@@ -184,6 +193,10 @@ change closed each one.
 | `malformed_chunk_closes_the_connection_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-01, green 3/3 in 0.45s under `-count=3`, without `-race`; this machine has no C toolchain for it). It exists to catch the half-open connection its header describes, the one commit 9ef1f9a ("server: close a secure channel when its connection ends or fails") closed: measured with that commit reverted the row is red 3/3, every arm ending in "the server left the connection open after a chunk it could not decode: the client's read ended with read tcp 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close, within 5s". Its verdict rests on bytes from outside gopcua - the raw client's chunk is written by hand in the row - and the clauses it quotes (OPC 10000-6 v1.05 §7.1.5, §6.7.7) were fetched from reference.opcfoundation.org, so unlike the older rows' citations they are checkable. |
 | `a_panic_while_answering_a_request_fails_only_that_request_test.go` | no constant; it landed with the change that recovers a panic in `server/` and `uasc/`. Measured 2026-12-18: against the tree that change started from, the child ends with `panic: valuePanics` and the row is red; green with the change. Its status checks are a round trip through two gopcua codecs; the half it is named after, the server outliving the panic, rests on the child's output. |
 | `wrong_typed_attribute_write_is_refused_and_not_stored_test.go` | no constant; the node-attribute type-check fix (Linear ENG-9229, targeted v0.9.6) closed it: Node.SetAttribute now type-checks a written non-Value attribute against the type the server reads back and refuses the write with Bad_TypeMismatch, storing nothing, and NodeNameSpace.SetAttribute passes the status to the wire per item. Measured 2026-12-23 on the tree this suite was written against, without `-race` (this machine has no C toolchain for it): the wrong-typed BrowseName write was answered Good and the read-back carried the written string - the poison the triage probe measured end to end; with the fix the scored write is refused and the BrowseName the node was built with is still there to read, the control arm's well-typed DisplayName write stays green, and the two-operation arm gets the per-item answer open62541's Service_Write shape gives (ua_server_async.c:1016-1037): Results[0] Bad_TypeMismatch, Results[1] Good, only the DisplayName changed. |
+
+| `closesession_with_delete_subscriptions_true_deletes_the_subscriptions_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix made CloseSession honour the deleteSubscriptions flag (server/session_service.go), which had left every subscription of a closed session registered with its run loop and the dead session's memory. The server package's unit test holds the reclamation half, run loops and heap included. Since the 2026-12-23 review pass it also scores the OPC 10000-4 §5.7.4.1 half: the Bad_SessionClosed Publish response the close owes a Publish queued on the closing session, which the fix's deletes would otherwise leave unanswered (the answer is the drain in server/session_service.go's CloseSession path). |
+| `closesession_keeps_the_subscriptions_until_their_own_lifetime_expires_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix: the flag-false case keeps subscriptions past their close (OPC 10000-4 §5.7.4.2 Table 19), so the row's expiry half asked when the kept subscription expires, and the fix's run-loop change (advancing the lifetime counter every publishing cycle, server/subscription_service.go) is what makes the revised counts Table 82 asks for actually function. Measured 2026-12-23 against the fix: the row's expiry leg expires in about 3 seconds. |
+| `create_subscription_revises_the_requested_counts_test.go` | no constant; it carried one until the GHSA-6gv5-xchf-r6q3 fix made CreateSubscription revise the requested counts (server/subscription_service.go): zeros become the server's minimum keep-alive and lifetime, oversized values are capped, and the revised lifetime is at least three times the revised keep-alive. Measured 2026-12-23 against the fix: a lifetime of MaxUint32 with keep-alive 0 is revised to 15000/100, and a legal 60/10 pair is honoured verbatim. |
 
 The constant in `read_while_writing_is_race_free_test.go` was closed by
 a change to `Attribute`'s locking. The two write-half rows are the guard
