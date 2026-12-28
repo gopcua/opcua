@@ -71,15 +71,23 @@ that main.
 | `republish_after_reconnect_test.go` | the client never asked for the notification it missed |
 | `republish_asks_for_each_missed_number_test.go` | the client never asked for what it missed, so there was no loop to walk |
 
-Two rows carry a constant today.
+## Constants closed by pull request 920, 2026-12-22
+
+https://github.com/gopcua/opcua/pull/920 merged into main and fixed the
+eighth behaviour that carried a constant. Its row was logging its
+`knownBug` line; it now passes, and its constant and every arm that read
+it went out in the change that rebased this suite onto that main.
+
+| row | behaviour that was missing |
+|---|---|
+| `close_waits_for_the_reconnect_monitor_test.go` | `Client.Close` cancelled the reconnect monitor and the publish loop and returned at once, so a monitor caught mid-step ran on after Close had returned and could still call into the application |
+
+One row carries a constant today.
 `no_acknowledgements_when_nothing_is_available_test.go` is the one 907
-did not fix. `close_waits_for_the_reconnect_monitor_test.go` scores
-`Client.Close` returning while the reconnect monitor is still inside the
-application's StateChangedFunc; https://github.com/gopcua/opcua/pull/920
-fixes it, and its constant goes out in the commit that merges it. It is
-the one row here with no OPC UA clause behind it: Part 4 says nothing
-about when a library's own Close may return, so the row holds gopcua to
-its own documentation of Close instead.
+did not fix. The close row was the one row here with no OPC UA clause
+behind it: Part 4 says nothing about when a library's own Close may
+return, so the row holds gopcua to its own documentation of Close
+instead, which #920 rewrote to name the wait.
 
 `data_resumes_after_late_bad_no_subscription_test.go`, written after 907,
 passes and carries no constant: https://github.com/gopcua/opcua/pull/957
