@@ -39,13 +39,31 @@ func (n *Node) NodeClass(ctx context.Context) (ua.NodeClass, error) {
 	return ua.NodeClass(v.Int()), nil
 }
 
+// attrValue returns the value a Read answer carried as T, checked
+// against the accessor's type instead of asserted: a Good answer is
+// wire data and does not promise that type. A null Variant returns
+// Bad_UnknownResponse, as checkResultCount does for a malformed answer;
+// a wrong-typed one returns Bad_TypeMismatch, as open62541's client does
+// (ua_client_highlevel.c).
+func attrValue[T any](v *ua.Variant) (T, error) {
+	var zero T
+	if v == nil || v.Value() == nil {
+		return zero, ua.StatusBadUnknownResponse
+	}
+	val, ok := v.Value().(T)
+	if !ok {
+		return zero, ua.StatusBadTypeMismatch
+	}
+	return val, nil
+}
+
 // BrowseName returns the browse name of the node.
 func (n *Node) BrowseName(ctx context.Context) (*ua.QualifiedName, error) {
 	v, err := n.Attribute(ctx, ua.AttributeIDBrowseName)
 	if err != nil {
 		return nil, err
 	}
-	return v.Value().(*ua.QualifiedName), nil
+	return attrValue[*ua.QualifiedName](v)
 }
 
 // Description returns the description of the node.
@@ -54,7 +72,7 @@ func (n *Node) Description(ctx context.Context) (*ua.LocalizedText, error) {
 	if err != nil {
 		return nil, err
 	}
-	return v.Value().(*ua.LocalizedText), nil
+	return attrValue[*ua.LocalizedText](v)
 }
 
 // DisplayName returns the display name of the node.
@@ -63,7 +81,7 @@ func (n *Node) DisplayName(ctx context.Context) (*ua.LocalizedText, error) {
 	if err != nil {
 		return nil, err
 	}
-	return v.Value().(*ua.LocalizedText), nil
+	return attrValue[*ua.LocalizedText](v)
 }
 
 // AccessLevel returns the access level of the node.
@@ -74,7 +92,11 @@ func (n *Node) AccessLevel(ctx context.Context) (ua.AccessLevelType, error) {
 	if err != nil {
 		return 0, err
 	}
-	return ua.AccessLevelType(v.Value().(uint8)), nil
+	level, err := attrValue[uint8](v)
+	if err != nil {
+		return 0, err
+	}
+	return ua.AccessLevelType(level), nil
 }
 
 // HasAccessLevel returns true if all bits from mask are
@@ -93,7 +115,11 @@ func (n *Node) UserAccessLevel(ctx context.Context) (ua.AccessLevelType, error) 
 	if err != nil {
 		return 0, err
 	}
-	return ua.AccessLevelType(v.Value().(uint8)), nil
+	level, err := attrValue[uint8](v)
+	if err != nil {
+		return 0, err
+	}
+	return ua.AccessLevelType(level), nil
 }
 
 // HasUserAccessLevel returns true if all bits from mask are

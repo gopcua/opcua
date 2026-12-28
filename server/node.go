@@ -200,18 +200,91 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 			return val
 		}
 	default:
+		// OPC 10000-4 §5.11.4.2 Table 53: "A Server shall return a
+		// Bad_TypeMismatch error if the data type of the written value
+		// is not the same type or subtype of the Attribute's DataType."
+		// The address space models no DataType hierarchy, so only the
+		// exact type the server reads back is accepted; a refused write
+		// stores nothing.
+		if !attrValueTypeOK(id, val) {
+			return ua.StatusBadTypeMismatch
+		}
 		n.attr[id] = val
 	}
 
 	return nil
 }
 
-func (n *Node) BrowseName() *ua.QualifiedName {
-	v := n.attr[ua.AttributeIDBrowseName]
-	if v == nil || v.Value.Value() == nil {
-		return &ua.QualifiedName{}
+// attrValueTypeOK reports whether val carries a Go value of the type the
+// server reads back for the attribute, for the non-Value attributes
+// gopcua models. An attribute the server does not model has no type to
+// check against. The Value attribute is not checked here: its type is the
+// node's DataType, which the address space does not track yet.
+func attrValueTypeOK(id ua.AttributeID, val *ua.DataValue) bool {
+	if val == nil || val.Value == nil || val.Value.Value() == nil {
+		return false
 	}
-	return v.Value.Value().(*ua.QualifiedName)
+	switch id {
+	case ua.AttributeIDBrowseName:
+		_, ok := val.Value.Value().(*ua.QualifiedName)
+		return ok
+	case ua.AttributeIDDisplayName, ua.AttributeIDDescription:
+		_, ok := val.Value.Value().(*ua.LocalizedText)
+		return ok
+	case ua.AttributeIDNodeClass:
+		// NodeClass reads both the int32 the wire carries and the
+		// uint32 the constructors store.
+		switch val.Value.Value().(type) {
+		case int32, uint32:
+			return true
+		default:
+			return false
+		}
+	case ua.AttributeIDDataType:
+		// DataType reads both forms the attribute is stored in
+		// (OPC 10000-3 §5.6.2 types it NodeId).
+		switch val.Value.Value().(type) {
+		case *ua.NodeID, *ua.ExpandedNodeID:
+			return true
+		default:
+			return false
+		}
+	case ua.AttributeIDEventNotifier:
+		// The spec types EventNotifier Byte; the constructors store an
+		// int16 zero, and no read path reads the stored value back.
+		switch val.Value.Value().(type) {
+		case byte, int16:
+			return true
+		default:
+			return false
+		}
+	case ua.AttributeIDAccessLevel, ua.AttributeIDUserAccessLevel:
+		_, ok := val.Value.Value().(uint8)
+		return ok
+	default:
+		return true
+	}
+}
+
+// attrAs returns the attribute's stored value as T, or the zero value
+// when it is unset, nil, or of another type: a hand-built Attributes
+// map, or a value stored before SetAttribute type-checked writes, can
+// hold anything, so the accessors answer the zero value instead of
+// asserting.
+func attrAs[T any](v *ua.DataValue) T {
+	var zero T
+	if v == nil || v.Value == nil || v.Value.Value() == nil {
+		return zero
+	}
+	val, _ := v.Value.Value().(T)
+	return val
+}
+
+func (n *Node) BrowseName() *ua.QualifiedName {
+	if v := attrAs[*ua.QualifiedName](n.attr[ua.AttributeIDBrowseName]); v != nil {
+		return v
+	}
+	return &ua.QualifiedName{}
 }
 
 func (n *Node) SetBrowseName(s string) {
@@ -219,13 +292,11 @@ func (n *Node) SetBrowseName(s string) {
 }
 
 func (n *Node) DisplayName() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDisplayName]
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
+	if v := attrAs[*ua.LocalizedText](n.attr[ua.AttributeIDDisplayName]); v != nil {
+		v.UpdateMask()
+		return v
 	}
-	val := v.Value.Value().(*ua.LocalizedText)
-	val.UpdateMask()
-	return val
+	return &ua.LocalizedText{}
 }
 
 func (n *Node) SetDisplayName(text, locale string) {
@@ -235,11 +306,10 @@ func (n *Node) SetDisplayName(text, locale string) {
 }
 
 func (n *Node) Description() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDescription]
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
+	if v := attrAs[*ua.LocalizedText](n.attr[ua.AttributeIDDescription]); v != nil {
+		return v
 	}
-	return v.Value.Value().(*ua.LocalizedText)
+	return &ua.LocalizedText{}
 }
 
 func (n *Node) SetDescription(text, locale string) {
@@ -265,12 +335,13 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 		}
 		return ua.NewTwoByteExpandedNodeID(0)
 	}
-	// The attribute value is not guaranteed to be an ExpandedNodeID: the Write
-	// service stores client-supplied values unvalidated (Node.SetAttribute),
-	// and the DataType attribute is spec-typed NodeId (Part 3, 5.6.2), so even
-	// a well-behaved client write stores a *ua.NodeID here. An unchecked
-	// assertion lets one such write panic the server on the next Browse that
-	// resolves a reference to this node.
+	// The attribute value is not guaranteed to be an ExpandedNodeID: a
+	// hand-built Attributes map, or a value stored before SetAttribute
+	// type-checked writes, can hold anything, and the DataType attribute
+	// is spec-typed NodeId (OPC 10000-3 §5.6.2), so even a well-behaved
+	// client write stores a *ua.NodeID here. An unchecked assertion lets
+	// one such write panic the server on the next Browse that resolves a
+	// reference to this node.
 	switch id := v.Value.Value().(type) {
 	case *ua.ExpandedNodeID:
 		return id

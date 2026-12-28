@@ -284,6 +284,12 @@ func (as *NodeNameSpace) SetAttribute(id *ua.NodeID, attr ua.AttributeID, val *u
 
 	err := n.SetAttribute(attr, val)
 	if err != nil {
+		// A refused write returns its status as a ua.StatusCode; hand
+		// it to the wire instead of flattening it to
+		// BadAttributeIDInvalid.
+		if status, ok := err.(ua.StatusCode); ok {
+			return status
+		}
 		return ua.StatusBadAttributeIDInvalid
 	}
 	as.srv.ChangeNotification(id)
