@@ -101,6 +101,24 @@ type harness struct {
 // nil service. Nothing is subscribed at seed time, so that call cannot
 // wedge whatever the locking looks like.
 func startServerAndClient() (*harness, func(), string) {
+	return startServerAndClientWithClientOptions()
+}
+
+// startServerAndClientWithClientOptions brings up the same fixture as
+// startServerAndClient, with the client options opts added to the
+// security mode the fixture itself sets. A row needs options of its own
+// when its stimulus draws an answer the client's monitor treats as the
+// end of the channel: a service result in servicefault.ChannelLost's
+// register (internal/servicefault) - Bad_SessionClosed among them -
+// reaches the monitor as a channel error, and with auto-reconnect on,
+// the default, the monitor answers it by closing the connection and the
+// secure channel to recreate them (client.go, monitor), so whatever the
+// row still has in flight on that connection loses its answer to the
+// teardown. A row that passes AutoReconnect(false) keeps its connection:
+// the monitor marks the client Disconnected and returns without touching
+// it, and the dispatcher keeps delivering what the server still owes the
+// row.
+func startServerAndClientWithClientOptions(opts ...opcua.Option) (*harness, func(), string) {
 	port, why := freePort()
 	if why != "" {
 		return nil, func() {}, why
@@ -123,7 +141,8 @@ func startServerAndClient() (*harness, func(), string) {
 	ns.SetValue(tag, int32(0))
 
 	endpoint := fmt.Sprintf("opc.tcp://127.0.0.1:%d", port)
-	client, err := opcua.NewClient(endpoint, opcua.SecurityMode(ua.MessageSecurityModeNone))
+	clientOpts := append([]opcua.Option{opcua.SecurityMode(ua.MessageSecurityModeNone)}, opts...)
+	client, err := opcua.NewClient(endpoint, clientOpts...)
 	if err != nil {
 		teardown()
 		return nil, func() {}, fmt.Sprintf("new client: %v", err)

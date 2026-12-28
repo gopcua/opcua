@@ -50,6 +50,27 @@
 // from the broker; the registry is read through registeredSubscription.
 // See harness.go.
 //
+// The row asks the fixture for one client option of its own:
+// AutoReconnect(false), through startServerAndClientWithClientOptions.
+// The Bad_SessionClosed answer the §5.7.4.1 arm scores is, by the
+// stack's own classification (internal/servicefault.ChannelLost), an
+// error that ends the channel for whoever sent the request - so the
+// client's monitor goroutine (client.go, monitor) answers it by closing
+// the connection and the secure channel to recreate them. The close's
+// own answer is already on the wire behind the queued Publish's: the
+// server's one monitor goroutine sends the drain's Bad_SessionClosed
+// before it sends the CloseSessionResponse (answerOutstandingPublishes
+// runs inside the CloseSession handler, server/session_service.go), and
+// with auto-reconnect on - the default - the monitor's teardown races
+// the dispatcher's delivery of that answer. When the teardown wins, the
+// in-flight CloseSession loses its answer to the closed connection and
+// the row's own close fails with EOF - a timing flake at roughly one
+// run in five, reproduced on plain main without -race. With
+// auto-reconnect off the monitor marks the client Disconnected and
+// returns without touching the connection, so both answers - the
+// Publish's Bad_SessionClosed and the close's own - arrive
+// deterministically, and the scored assertions are the same either way.
+//
 // The row asserts the outcome and nothing about how the server reaches it:
 // the subscription is registered before the close - the constructed
 // stimulus, not a hoped-for one - the CloseSession answer arrives Good
@@ -90,11 +111,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/ua"
 )
 
 func TestCloseSessionWithDeleteSubscriptionsTrueDeletesTheSubscriptions(t *testing.T) {
-	h, teardown, why := startServerAndClient()
+	// AutoReconnect(false) for the reason the header comment gives: the
+	// Bad_SessionClosed answer the row scores must not let the client's
+	// monitor tear the connection down while the close's own answer is
+	// still in flight on it.
+	h, teardown, why := startServerAndClientWithClientOptions(opcua.AutoReconnect(false))
 	defer teardown()
 	if why != "" {
 		t.Fatalf("could not set the test up: %s", why)
