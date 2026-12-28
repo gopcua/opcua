@@ -221,7 +221,9 @@ func Listen(ctx context.Context, endpoint string, ack *Acknowledge) (*Listener, 
 //
 // Accept runs the handshake before it returns, without a deadline, so a client
 // that connects and never sends Hello blocks it. A server that accepts in a loop
-// should use AcceptTCP and Handshake instead.
+// should use AcceptTCP and Handshake instead. The zero timeout leaves the
+// reverse dial a ReverseHello asks for unbounded too; the accept loop the
+// server package ships always passes Handshake its handshake timeout.
 func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 	c, err := l.l.AcceptTCP()
 	if err != nil {
@@ -243,22 +245,35 @@ func (l *Listener) AcceptTCP() (*net.TCPConn, error) {
 
 // Handshake runs the server side of the UACP handshake on c, which AcceptTCP
 // returned, and returns the established connection. A timeout greater than zero
-// bounds the handshake. c is closed when the handshake fails.
+// bounds the handshake, the reverse dial a ReverseHello asks for included. c is
+// closed when the handshake fails.
 func (l *Listener) Handshake(c *net.TCPConn, timeout time.Duration) (*Conn, error) {
+	var deadline time.Time
 	if timeout > 0 {
-		if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+		deadline = time.Now().Add(timeout)
+		if err := c.SetDeadline(deadline); err != nil {
 			c.Close()
 			return nil, err
 		}
 	}
 	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack}
-	if err := conn.srvhandshake(l.endpoint); err != nil {
+	if err := conn.srvhandshake(l.endpoint, deadline); err != nil {
 		c.Close()
 		return nil, err
 	}
-	if timeout > 0 {
+	if !deadline.IsZero() {
 		// The handshake may have replaced the connection (ReverseHello), so
-		// clear the deadline on the one it ended with.
+		// settle the deadline on the one it ends with, and clear it: the
+		// deadline bounds the handshake alone. It comes from the SetDeadline
+		// above — DialContext leaves no deadline on the socket it returns,
+		// and the reverse dial carried it only as the ctx bound of the dial
+		// itself — and it is there so that a client that never sends its
+		// Hello cannot hold the connection, and the handshake's goroutine
+		// and socket, past the deadline. Once the handshake completes, the
+		// connection it ends with is a live session connection — the
+		// replacement no less than the accepted connection — and the
+		// session's traffic must not time out at a deadline meant to bound
+		// the handshake.
 		if err := conn.TCPConn.SetDeadline(time.Time{}); err != nil {
 			conn.TCPConn.Close()
 			return nil, err
@@ -454,7 +469,7 @@ func (c *Conn) handshake(ctx context.Context, endpoint string) error {
 	}
 }
 
-func (c *Conn) srvhandshake(endpoint string) error {
+func (c *Conn) srvhandshake(endpoint string, deadline time.Time) error {
 	b, err := c.Receive()
 	if err != nil {
 		c.SendError(ua.StatusBadTCPInternalError)
@@ -496,8 +511,18 @@ func (c *Conn) srvhandshake(endpoint string) error {
 		}
 		debug.Printf("uacp %d: connecting to %s", c.id, rhe.ServerURI)
 		c.Close()
+		// The dial is part of the handshake, so it runs under the handshake's
+		// deadline: a ServerURI that neither accepts nor refuses the
+		// connection would otherwise hold the handshake — and its goroutine
+		// and socket — past the deadline it was given.
+		ctx := context.Background()
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Until(deadline))
+			defer cancel()
+		}
 		var dialer net.Dialer
-		c2, err := dialer.DialContext(context.Background(), "tcp", rhe.ServerURI)
+		c2, err := dialer.DialContext(ctx, "tcp", rhe.ServerURI)
 		if err != nil {
 			return err
 		}
