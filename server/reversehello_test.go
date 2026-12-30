@@ -17,39 +17,13 @@ import (
 	"github.com/gopcua/opcua/ua"
 )
 
-// Tests for the server's handling of a ReverseHello (RHEF) whose reverse dial
-// fails, written for the fix-time suite of GHSA-25vq-fgwr-4pmh (Linear
-// ENG-9131, gopcua v0.9.6). The uacp tests in
-// uacp/handshake_reversehello_test.go score the handshake's own answer; these
-// tests score what the server around it does: the connection the frame
-// arrived on is closed at once, the failed handshake is reported and leaves
-// no handshake goroutine behind, and the server goes on serving full
-// sessions. Each handshake runs in its own goroutine and a failed handshake
-// ends only its own connection, which gopcua passes since
-// https://github.com/gopcua/opcua/pull/928; these tests carry no knownBug
-// constant because they pin that guarantee for the ReverseHello dial, and
-// they pass before and after the v0.9.6 bound on the dial itself.
+// Test for what the server does when the dial a ReverseHello asks for is
+// refused: it closes the connection the message arrived on, reports the failed
+// handshake, leaves no handshake goroutine behind and keeps serving other
+// clients.
 //
-// The refused dial these tests use - a loopback port with nothing listening
-// on it - is the kernel's instant refusal, measured at well under a
-// millisecond on loopback. The dial that can wait, a ServerURI that swallows
-// SYNs, is scored against the full server by
-// reversehello_pending_dial_linux_test.go.
-//
-// What these tests deliberately do not assert: anything about a reverse dial
-// that succeeds. gopcua's handling of ReverseHello is scheduled to change
-// again after v0.9.6, to refusing the message outright, and these tests are
-// superseded together with that change: an outright refusal answers the frame
-// with an Error message where the refused dial closes the connection in
-// silence.
-//
-// TODO(oss-baseline): the test keys the server's failure report on the
-// "handshake with " prefix of the line handshakeAndRegister logs, the way
-// recover_test.go's dropLogger keys on "dropping "; a reword there must reword
-// here too, or the test times out instead of failing. The leak evidence
-// reads the handshakeAndRegister entry frame of the goroutine the server
-// starts per accepted connection - the goroutine's existence, not the
-// mechanism it is stuck in, which is the library's to choose.
+// The test finds the report by the "handshake with " prefix that
+// handshakeAndRegister logs, so it fails if that prefix changes.
 
 // startReverseHelloServer starts a server with one readable variable and
 // returns its endpoint together with the variable's node id.

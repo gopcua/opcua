@@ -13,31 +13,8 @@ import (
 	"github.com/gopcua/opcua/internal/synblackhole"
 )
 
-// A hostile ReverseHello whose ServerURI swallows SYNs pins the server's
-// handshake goroutine and its socket in the reverse dial - for the kernel's
-// SYN-retry period before the v0.9.6 bound (GHSA-25vq-fgwr-4pmh, Linear
-// ENG-9131), and for the handshake timeout after it. A legitimate client
-// must still connect and complete a session while that dial is pending: each
-// handshake runs in its own goroutine and a stalled one holds up no other
-// connection, which gopcua passes since
-// https://github.com/gopcua/opcua/pull/928. This test pins that guarantee
-// in the one stalled state the ReverseHello can produce, and passes before
-// and after the bound; it carries no knownBug constant because it scores
-// the accept loop's guarantee, not the dial's bound (uacp/
-// handshake_reversehello_dial_linux_test.go scores that).
-//
-// What the test deliberately does not assert: anything about a reverse dial
-// that succeeds. gopcua's handling of ReverseHello is scheduled to change
-// again after v0.9.6, to refusing the message outright; the pending dial this
-// test constructs is then never started, the condition is gone with the
-// stimulus, and the test is superseded together with that change.
-//
-// TODO(oss-baseline): this file is build-tagged linux for the same reason as
-// uacp/handshake_reversehello_dial_linux_test.go: the test needs a loopback
-// endpoint whose SYNs go unanswered, which is Linux backlog-overflow
-// behaviour. The Windows CI leg runs make test, which does not include this
-// file; the accept-loop guarantee it scores is protocol behaviour and holds
-// there too, but this test cannot construct its stimulus there.
+// This file is Linux only, for the reason given in
+// uacp/handshake_reversehello_dial_linux_test.go.
 
 // A hostile ReverseHello whose reverse dial is pending must not hold up
 // anyone else: a legitimate client connects and completes a session while the
