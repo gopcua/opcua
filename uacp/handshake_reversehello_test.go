@@ -14,39 +14,11 @@ import (
 	"github.com/gopcua/opcua/ua"
 )
 
-// Tests for the ReverseHello half of the server-side handshake
-// (Conn.srvhandshake, case RHEF), written for the fix-time suite of
-// GHSA-25vq-fgwr-4pmh (Linear ENG-9131, gopcua v0.9.6). The fix that suite is
-// written against bounds the ReverseHello's reverse dial by the deadline the
-// handshake was given; the two tests here are the controls that hold on both
-// sides of that fix, and the test that scores the bound itself lives in
-// handshake_reversehello_dial_linux_test.go, on the SYN-blackhole fixture
-// the two packages share in internal/synblackhole:
-//   - an invalid ReverseHello is refused with its transport Error message, and
-//     the ServerURI it carries is never dialed. gopcua passes it, measured by
-//     these tests, which is why they carry no knownBug constant.
-//   - a ReverseHello whose ServerURI the kernel refuses at once (a loopback
-//     port with nothing listening) fails the handshake at once, not at the
-//     deadline. gopcua passes it, measured by this test; measured, the refused
-//     loopback dial fails the handshake in well under a millisecond.
-//
-// What these tests deliberately do not assert: anything about a reverse dial
-// that succeeds. gopcua's handling of ReverseHello is scheduled to change
-// again after v0.9.6, to refusing the message outright, and these tests pin
-// only what stays true across that change.
-//
-// The Error codes asserted for the invalid frames are the ones srvhandshake's
-// own checks produce today - Bad_TCPInternalError for a body that does not
-// decode, Bad_TCPEndpointURLInvalid for an EndpointURL that is not the
-// listener's; OPC 10000-6 §7.1.2.5 says the Error message carries them,
-// the code meanings are OPC 10000-6 §7.1.5 Table 79, and the canonical
-// spellings there
-// are Bad_TcpInternalError and Bad_TcpEndpointUrlInvalid - the repo's
-// TCP-uppercase spellings are local. A change that refuses ReverseHello
-// outright supersedes these codes: open62541 refuses an inbound ReverseHello
-// with Bad_TcpMessageTypeInvalid (ua_transport_tcp.c processSecureChannelMessage
-// default arm) - the target code when the outright refusal lands - and these
-// tests rebase together with it.
+// Tests for how the server side of the handshake answers a ReverseHello: an
+// invalid one is refused with an Error message and its ServerURI is never
+// dialed, and a refused dial ends the handshake at once instead of at the
+// deadline. OPC 10000-6 §7.1.2.5 has the Error message carry the code, and
+// §7.1.5 Table 79 defines the codes.
 
 // countingListener listens on loopback and counts the connections it receives,
 // standing in for the host a ReverseHello points the server at. The tests that

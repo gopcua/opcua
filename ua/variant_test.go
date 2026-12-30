@@ -7,6 +7,7 @@ package ua
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -698,6 +699,24 @@ func TestArray(t *testing.T) {
 
 		_, err := Decode(b, MustVariant([]uint32{0}))
 		require.ErrorIs(t, err, StatusBadEncodingLimitsExceeded)
+	})
+	t.Run("length exceeds remaining bytes", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask
+			0x8d, // DateTime array
+			// array length
+			0xff, 0xff, 0x00, 0x00, // 65535, but no values follow
+		}
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := new(Variant).Decode(b)
+		runtime.ReadMemStats(&after)
+
+		require.Error(t, err)
+		// Decoding fails without the length check too, but only after
+		// allocating the whole array.
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 	})
 	t.Run("dimensions length negative", func(t *testing.T) {
 		b := []byte{

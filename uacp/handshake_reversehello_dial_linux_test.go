@@ -14,39 +14,9 @@ import (
 	"github.com/gopcua/opcua/internal/synblackhole"
 )
 
-// The test this file holds scores the bound the fix for GHSA-25vq-fgwr-4pmh
-// (Linear ENG-9131, gopcua v0.9.6) puts on the ReverseHello's reverse dial: a
-// ReverseHello whose ServerURI swallows SYNs - a host that neither accepts nor
-// refuses the connection - must not hold the handshake past the deadline it
-// was given. Today the dial in Conn.srvhandshake (case RHEF) runs on
-// context.Background(), so the handshake goroutine and its socket sit in the
-// kernel's SYN retry for the OS's dial timeout - about two minutes with
-// Linux's default tcp_syn_retries - and one such frame per stuck dial is
-// pinned for that whole period.
-//
-// The neighbouring tests are the controls in handshake_reversehello_test.go:
-// they score the refusals that happen before the dial (invalid frames) and at
-// once (a refused port); this test scores the one dial that can wait. What it
-// deliberately does not assert: anything about a reverse dial that succeeds.
-// The fix this test is written against is a stability bound on the dial that
-// fails; gopcua's handling of ReverseHello is scheduled to change again after
-// v0.9.6, to refusing the message outright, and this test is superseded
-// together with that change.
-//
-// TODO(oss-baseline): this file is build-tagged linux because the fixture
-// needs a loopback endpoint whose SYNs go unanswered, and that is Linux
-// backlog-overflow behaviour: a listener with a backlog of one, filled with
-// connections the test holds open, so the kernel drops further SYNs. On
-// kernels that answer or refuse backlog overflow instead, the fixture's own
-// control catches it and the test declines. The Windows CI leg runs make test,
-// which does not include this file; the bound it scores is protocol behaviour
-// and holds there too, but this test cannot construct its stimulus there.
-//
-// TODO(oss-baseline): the test scores the bound through behaviour - the
-// handshake must end within the timeout it was given - and stays agnostic
-// about how the fix derives the dial's deadline, so the fix's choice of
-// deadline survives it. It also does not assert the error's wording, only
-// that the handshake reports failure; the wording is the fix's to pick.
+// This file is Linux only: the test needs an address that never answers a
+// connection attempt, and synblackhole builds one from how Linux handles a
+// full accept queue.
 
 // A ReverseHello whose ServerURI swallows SYNs must not hold the handshake
 // past the deadline it was given: the whole exchange, the reverse dial

@@ -67,20 +67,8 @@ func TestListener_HandshakeClearsTheDeadline(t *testing.T) {
 	require.Equal(t, "ping", string(b))
 }
 
-// The same guarantee on the connection a ReverseHello may replace the accepted
-// one with: a reverse dial that succeeds completes the handshake, and the
-// connection the handshake ends with is a live session connection, so the
-// deadline must clear on it too - a legitimate ReverseHello peer must not get
-// a socket that dies at the handshake's deadline mid-session. This is the
-// reverse-connection sibling of TestListener_HandshakeClearsTheDeadline,
-// which scores the accepted connection; the reverse handshake completes with
-// the dial itself, so the peer speaks only after it, and the bytes it writes
-// stand for the session's traffic, a reverse client's Hello first of all.
-//
-// Like the ReverseHello rows in handshake_reversehello_test.go, this row is
-// superseded together with the change scheduled after v0.9.6 that refuses the
-// message outright: an outright refusal never dials, so no replacement
-// connection exists to score.
+// The deadline must clear on the connection a ReverseHello dials too, because
+// that connection replaces the accepted one after the handshake.
 func TestListener_HandshakeClearsTheDeadlineOnTheReverseDialedConnection(t *testing.T) {
 	ctx := context.Background()
 	l, err := Listen(ctx, "opc.tcp://127.0.0.1:0", nil)
