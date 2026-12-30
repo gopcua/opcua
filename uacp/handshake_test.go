@@ -68,7 +68,7 @@ func TestListener_HandshakeClearsTheDeadline(t *testing.T) {
 }
 
 // The deadline must clear on the connection a ReverseHello dials too, because
-// that connection replaces the accepted one after the handshake.
+// the handshake replaces the accepted connection with it.
 func TestListener_HandshakeClearsTheDeadlineOnTheReverseDialedConnection(t *testing.T) {
 	ctx := context.Background()
 	l, err := Listen(ctx, "opc.tcp://127.0.0.1:0", nil)

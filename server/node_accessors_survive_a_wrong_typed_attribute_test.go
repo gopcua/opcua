@@ -32,8 +32,7 @@ func TestNodeAccessorsSurviveAWrongTypedAttribute(t *testing.T) {
 		{"Description wrong type", ua.AttributeIDDescription,
 			DataValueFromValue(int32(7)), &ua.LocalizedText{}, true},
 
-		// The controls: a well-typed stored value passes through, on
-		// this tree as after the fix.
+		// The controls: a well-typed stored value passes through.
 		{"BrowseName well-typed", ua.AttributeIDBrowseName,
 			DataValueFromValue(attrs.BrowseName("temperature")), attrs.BrowseName("temperature"), false},
 		{"DisplayName well-typed", ua.AttributeIDDisplayName,
@@ -49,7 +48,7 @@ func TestNodeAccessorsSurviveAWrongTypedAttribute(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := NewVariableNode(ua.NewNumericNodeID(1, 100), "temperature", int32(7))
 
-			// Set after construction, because NewVariableNode replaces a DisplayName
+			// Set after construction, because NewNode replaces a DisplayName
 			// of the wrong type.
 			n.attr[tc.attr] = tc.val
 

@@ -33,8 +33,9 @@ func TestSessionTokensDoNotRepeat(t *testing.T) {
 	seen := make(map[string]bool, n)
 	for range n {
 		tok := sb.NewSession().AuthTokenID
-		require.False(t, seen[tok.String()], "token %s repeats", tok)
-		seen[tok.String()] = true
+		key := tok.String()
+		require.False(t, seen[key], "token %s repeats", key)
+		seen[key] = true
 		require.NoError(t, sb.Close(tok))
 	}
 }
