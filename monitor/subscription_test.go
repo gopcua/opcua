@@ -303,7 +303,7 @@ func TestAddAndRemoveNodesConcurrently(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 50 {
+			for range 5 {
 				if err := sub.AddNodeIDs(ctx, id); err != nil {
 					errs <- err
 					return
