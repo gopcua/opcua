@@ -25,6 +25,10 @@ type channelBroker struct {
 	// s is a slice of all SecureChannels watched by the channelBroker
 	s map[uint32]*uasc.SecureChannel
 
+	// conns holds the UACP connection of each channel in s, so Close can end
+	// the connection that a blocked Receive is reading from.
+	conns map[uint32]*uacp.Conn
+
 	// Next Secure Channel ID to issue to a client
 	secureChannelID uint32
 
@@ -62,6 +66,7 @@ func newChannelBroker(logger Logger, offeredSecurityPolicies map[string][]ua.Mes
 	return &channelBroker{
 		endpoints:               make(map[string]*ua.EndpointDescription),
 		s:                       make(map[uint32]*uasc.SecureChannel),
+		conns:                   make(map[uint32]*uacp.Conn),
 		msgChan:                 make(chan *uasc.MessageBody),
 		secureChannelID:         uint32(rng.Int31()),
 		secureTokenID:           uint32(rng.Int31()),
@@ -115,6 +120,7 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 		return io.EOF
 	}
 	c.s[secureChannelID] = sc
+	c.conns[secureChannelID] = conn
 	// Add under mu, before Close can set closed and start waiting, so wg.Add never runs
 	// concurrently with wg.Wait.
 	c.wg.Add(1)
@@ -162,6 +168,7 @@ outer:
 
 	c.mu.Lock()
 	delete(c.s, secureChannelID)
+	delete(c.conns, secureChannelID)
 	c.mu.Unlock()
 	c.wg.Done()
 
@@ -174,8 +181,13 @@ func (c *channelBroker) Close() error {
 	var err error
 	c.mu.Lock()
 	c.closed = true
-	for _, s := range c.s {
+	for id, s := range c.s {
 		s.Close()
+		// sc.Close only sends CloseSecureChannel. Close the connection too, so
+		// the Receive in RegisterConn returns and the client sees the end.
+		if conn := c.conns[id]; conn != nil {
+			conn.Close()
+		}
 	}
 	c.mu.Unlock()
 
