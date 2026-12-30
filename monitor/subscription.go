@@ -438,17 +438,26 @@ func (s *Subscription) RemoveNodeIDs(ctx context.Context, nodes ...*ua.NodeID) e
 		return nil
 	}
 
-	var toRemove []Item
+	toRemove := s.itemsForNodeIDs(nodes)
+
+	return s.RemoveMonitorItems(ctx, toRemove...)
+}
+
+// itemsForNodeIDs returns the monitored item of each node that is monitored.
+func (s *Subscription) itemsForNodeIDs(nodes []*ua.NodeID) []Item {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var items []Item
 	for _, node := range nodes {
 		for _, item := range s.itemLookup {
 			if item.nodeID.String() == node.String() {
-				toRemove = append(toRemove, item)
+				items = append(items, item)
 				break
 			}
 		}
 	}
-
-	return s.RemoveMonitorItems(ctx, toRemove...)
+	return items
 }
 
 // RemoveMonitorItems removes nodes
@@ -548,15 +557,7 @@ func (s *Subscription) SetMonitoringModeForNodeIDs(ctx context.Context, monitori
 		return nil
 	}
 
-	var toSet []Item
-	for _, node := range nodes {
-		for _, item := range s.itemLookup {
-			if item.nodeID.String() == node.String() {
-				toSet = append(toSet, item)
-				break
-			}
-		}
-	}
+	toSet := s.itemsForNodeIDs(nodes)
 
 	return s.SetMonitoringMode(ctx, monitoringMode, toSet...)
 }

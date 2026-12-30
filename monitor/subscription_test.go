@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -286,4 +287,41 @@ func TestAddNodeIDsWithNilParametersNotifies(t *testing.T) {
 	got := valuesByNodeID(t, ch, 1)
 	require.Equal(t, wantValues(nodeIDs, 1), got,
 		"the nil-parameters node's value must arrive under its own NodeID; got %v", got)
+}
+
+// TestAddAndRemoveNodesConcurrently verifies that nodes of one subscription
+// can be added, removed and switched between monitoring modes concurrently.
+func TestAddAndRemoveNodesConcurrently(t *testing.T) {
+	ctx := context.Background()
+
+	endpoint, nodeIDs := startTestServer(t)
+	sub, _ := newTestSubscription(t, ctx, endpoint)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(nodeIDs))
+	for _, id := range nodeIDs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if err := sub.AddNodeIDs(ctx, id); err != nil {
+					errs <- err
+					return
+				}
+				if err := sub.SetMonitoringModeForNodeIDs(ctx, ua.MonitoringModeDisabled, id); err != nil {
+					errs <- err
+					return
+				}
+				if err := sub.RemoveNodeIDs(ctx, id); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
