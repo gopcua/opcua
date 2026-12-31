@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"net"
 	"testing"
 
 	"github.com/gopcua/opcua"
@@ -15,17 +17,10 @@ func TestBrowse(t *testing.T) {
 	ctx := context.Background()
 
 	// start the server
-	s := server.New(
-		server.EndPoint("localhost", 4840),
-	)
-	populateServer(s)
-	if err := s.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	endpoint := startBrowseServer(t)
 
 	// prepare the client
-	c, err := opcua.NewClient("opc.tcp://localhost:4840")
+	c, err := opcua.NewClient(endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +51,49 @@ func TestBrowse(t *testing.T) {
 	if !found {
 		t.Errorf("TestVar1 not found in nodeList: %v", nodeList)
 	}
+}
+
+// startBrowseServer starts the example server on a port the kernel picks
+// and returns its endpoint URL. A fixed port such as 4840 collides with
+// other packages that go test runs in parallel (tests/go binds 4840).
+// server.New fixes the address from its first endpoint, so a port taken
+// between the probe and Start is retried on a fresh one.
+func startBrowseServer(t *testing.T) string {
+	t.Helper()
+
+	const attempts = 5
+	for range attempts {
+		port, err := freeTCPPort()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s := server.New(
+			server.EndPoint("127.0.0.1", port),
+		)
+		populateServer(s)
+		if err := s.Start(context.Background()); err != nil {
+			t.Logf("server did not start on port %d, retrying: %v", port, err)
+			continue
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return fmt.Sprintf("opc.tcp://127.0.0.1:%d", port)
+	}
+
+	t.Fatal("no free port survived long enough to start the server")
+	return ""
+}
+
+func freeTCPPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		return 0, err
+	}
+	return port, nil
 }
 
 func populateServer(s *server.Server) {
