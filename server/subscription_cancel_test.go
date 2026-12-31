@@ -38,7 +38,7 @@ func TestServerAnswersAfterSubscriptionCancelledWithNotificationsQueued(t *testi
 	require.NoError(t, c.Connect(ctx))
 	defer c.Close(context.Background())
 
-	// More items than NotifyChannel holds (100). Each one queues its initial notification.
+	// More items than the notification channel held (100). Each one queues its initial notification.
 	node := ua.NewNumericNodeID(0, id.Server_ServerStatus_CurrentTime)
 	items := make([]*ua.MonitoredItemCreateRequest, 150)
 	for i := range items {
