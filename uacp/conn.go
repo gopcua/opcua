@@ -94,6 +94,7 @@ type PreResolver interface {
 // Dialer establishes a connection to an endpoint.
 type Dialer struct {
 	// Dialer establishes the TCP connection. Defaults to net.Dialer.
+	// Its Timeout also covers the HEL/ACK handshake.
 	Dialer *net.Dialer
 
 	// ClientACK defines the connection parameters requested by the client.
@@ -123,6 +124,15 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 		dl = &net.Dialer{}
 	}
 
+	// The dial timeout covers the host lookup, every address tried and the
+	// HEL/ACK handshake: a server can accept the TCP connection and never
+	// answer.
+	if dl.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dl.Timeout)
+		defer cancel()
+	}
+
 	c, err := d.dialTCP(ctx, dl, raddr.Hostname(), raddr.Port())
 	if err != nil {
 		return nil, err
@@ -148,13 +158,6 @@ func (d *Dialer) Dial(ctx context.Context, endpoint string) (*Conn, error) {
 func (d *Dialer) dialTCP(ctx context.Context, dl *net.Dialer, host, port string) (net.Conn, error) {
 	if _, err := netip.ParseAddr(host); d.PreResolver == nil || err == nil {
 		return dl.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	}
-
-	// The dial timeout covers the lookup and every address tried after it.
-	if dl.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, dl.Timeout)
-		defer cancel()
 	}
 
 	addrs, err := d.PreResolver.LookupIPAddr(ctx, host)
